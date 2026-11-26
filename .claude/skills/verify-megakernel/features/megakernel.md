@@ -31,6 +31,11 @@ difference per tensor and exits 1 when a limit is exceeded.
   fact: blocks per SM whose shared memory does not fit on an SM, a KV cache that does not
   fit in device memory next to the weights, and an `n_ctx` past the model's
   `context_length`.
+- `mega-watchdog`: `megakernel_test` runs 10,000 steps with no hang. The cache holds 4,096
+  positions, so the test restarts the sequence at position 0 each time it is full and feeds
+  the first token again. Every decode returns a token, and every later pass's tokens equal
+  the first pass's at the same position. It moves the barrier count so that it wraps at the
+  first barrier of step 5,000, and checks that it did. ctest gives it a 120 s timeout.
 
 ## How to get to it (user POV)
 
@@ -38,8 +43,9 @@ difference per tensor and exits 1 when a limit is exceeded.
   `<dir>/forward --megakernel tests/data/reference/planets/tokens.txt`.
 - `--generate <n>` sets how many tokens to generate. `--check` adds the comparison.
 - ctest runs the engine as `engine.generates_the_reference_tokens`, and the comparison as `megakernel.each_phase_matches_reference` (45 positions)
-  and `megakernel.matches_reference_at_333_positions`. They need the
-  model and a GPU, but no llama.cpp dump.
+  and `megakernel.matches_reference_at_333_positions`, and the watchdog as
+  `Watchdog.TenThousandStepsAcrossRestartsAndACounterWrap` (`megakernel_test`). They need
+  the model and a GPU, but no llama.cpp dump.
 
 ## Driving it with verify.sh
 
@@ -137,7 +143,14 @@ Preconditions:
 - **GPU.** Configure with `-DMK_GPU=Rtx5070` and build `engine` and `forward`. Both exit 1
   on this machine with `built for the RTX 5070 (48 SMs), this GPU has 66 SMs`, after the
   `file:` line and before the upload.
-- **Proof.** The `.stdout` files and the three sanitizer logs.
+- **Watchdog.** Run `$S/engine-build/megakernel_test`. Expect `[  PASSED  ] 1 test.` in
+  about 27 s (measured 26.5 s, three runs on 2026-11-27). It proves that the barriers hold
+  over 10,000 steps, across two restarts of the sequence and a wrap of the 32-bit barrier
+  count. One step adds 22,440 to the count (170 barriers of 132 blocks). Two scratch-copy
+  mutations fail it: an unsigned `*arrived < target` in `barrier()` fails at `step 5000,
+  pass 2, position 904`, the wrap. Reading the cache at the step's own position (`j <= pos`
+  in `attention_part`) fails at `step 4104, pass 2, position 8`.
+- **Proof.** The `.stdout` files, the three sanitizer logs and the watchdog's output.
 
 ## Gotchas
 

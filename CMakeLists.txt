@@ -288,6 +288,15 @@ if(TARGET forward)
   add_test(NAME megakernel.matches_reference_at_333_positions
     COMMAND forward --megakernel --check --generate 320
             ${CMAKE_SOURCE_DIR}/tests/data/reference/planets/tokens.txt)
+  # 10,000 megakernel steps. A hang fails at the timeout instead of blocking the suite.
+  add_executable(megakernel_test tests/megakernel/watchdog_test.cpp)
+  target_link_libraries(megakernel_test PRIVATE forward_pass gguf_header GTest::gtest_main
+    project_warnings)
+  # The test moves the barrier count on the device with cudaMemcpy.
+  target_include_directories(megakernel_test SYSTEM PRIVATE
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_compile_definitions(megakernel_test PRIVATE MODEL_GGUF="${MODEL_GGUF}")
+  gtest_discover_tests(megakernel_test PROPERTIES TIMEOUT 120)
 endif()
 
 # The forward pass against llama.cpp's dump of the committed prompt. The dump is not in the

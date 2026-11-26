@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-11-25. The header tool, the weights loader and the reference forward pass
+Status as of 2026-11-27. The header tool, the weights loader and the reference forward pass
 are done. The engine cannot generate text yet. Nothing below "Done" is started.
 
 ## The rule: compile time only
@@ -85,8 +85,8 @@ What is a type or a checked constant now: the configuration (`MegakernelConfig`:
 KV format, context, GPU, grid, row kernel), the model (`ModelSpec`: `Qwen3`, read from
 `model.hpp`), the phases of a layer (`LayerPhases`, checked by
 `well_ordered`), and the row schedule (`rows_of`, checked by `partitions`).
-`engine --tokens <tokens.txt>` decodes through it. Still open from the list below: the
-watchdog test.
+`engine --tokens <tokens.txt>` decodes through it. On 2026-11-27 a watchdog test
+(`tests/megakernel/watchdog_test.cpp`) ran 10,000 steps without a hang, in 26.5 s.
 
 - **Configuration is a type.** One `struct` names the build's choices: the KV format, the
   GPU, the context length. The kernel is a template over it. `model.hpp` supplies the rest.
@@ -100,11 +100,17 @@ watchdog test.
 Done when, on the 4070 Ti SUPER and the Qwen3-0.6B BF16 file:
 
 - every tensor matches the reference pass (exact arithmetic) within the reduction-order
-  tolerance, and the 32 greedy tokens of `planets` equal llama.cpp's
-- `compute-sanitizer` memcheck, racecheck and synccheck report 0 errors, and a watchdog
-  test shows no hang over 10,000 steps
+  tolerance, and the 32 greedy tokens of `planets` equal llama.cpp's (done: ctest checks
+  both)
+- `compute-sanitizer` memcheck, racecheck and synccheck report 0 errors (done), and a watchdog
+  test shows no hang over 10,000 steps (done: `megakernel_test` restarts the sequence at
+  position 0 each time the 4,096-position cache is full, and every later pass's tokens equal
+  the first pass's. The barrier count is moved so that it wraps at step 5,000. ctest fails
+  it after 120 s)
 - measured tokens/s at context 1, 1,024 and 4,096 are reported next to the ceiling, with
-  the limiter named. The bar is llama.cpp's 381 tokens/s. The goal is 450 or more.
+  the limiter named. The bar is llama.cpp's 381 tokens/s. The goal is 450 or more. (Done:
+  the table above, measured over 141, 1,037 and 4,013 positions, and the bar is met at 433.
+  Open: the goal of 450.)
 
 ### 2. Text in, text out
 

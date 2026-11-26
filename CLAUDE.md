@@ -55,7 +55,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `megakernel/schedule_test.cpp`, `config/model_spec_test.cpp` and
   `config/gpu_catalogue_test.cpp` (one binary,
   `host_test`);
-  `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU); `smoke_test.cpp`.
+  `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);
+  `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
+  a model with a forward pass and a GPU); `smoke_test.cpp`.
 - `tests/data/`: `toy.gguf` (384 bytes, the main fixture), `make_test_gguf.py`, and a uv
   venv with gguf-py (`tests/data/.venv/bin/python -I`).
 - `models/`: real models, gitignored, may be missing. Tests that need one skip.
