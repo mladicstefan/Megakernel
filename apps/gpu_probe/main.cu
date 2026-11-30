@@ -2,7 +2,9 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -34,12 +36,36 @@ std::string catalogue_types() {
     return out;
 }
 
-// Stderr is the whole of CMake's error: one message that says what to do.
-int fail(const std::string& what) {
+// Stderr is the whole of CMake's error: one message that says what to do. `hint` is the line
+// for this value specifically, empty when there is nothing more to say than the list.
+int fail(const std::string& what, const std::string& hint = {}) {
     std::fprintf(stderr,
-                 "%s\nBuild for a GPU that is not in this machine with -DMK_GPU=<type>, one of: %s\n",
-                 what.c_str(), catalogue_types().c_str());
+                 "%s\n%sBuild for a GPU that is not in this machine with -DMK_GPU=<type>, one of: %s\n",
+                 what.c_str(), hint.c_str(), catalogue_types().c_str());
     return 1;
+}
+
+// The catalogue type a typo'd MK_GPU meant, or nullptr when none or more than one fits: what
+// it meant, not what it is not. Case-insensitive, and either name may start the other, so
+// Rtx4070ti and rtx5070 both name a type. An exact name never reaches here.
+const Entry* meant(std::string_view want) {
+    const auto same_letter = [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+    };
+    const Entry* one = nullptr;
+    for (const Entry& e : catalogue) {
+        const std::string_view type{e.type};
+        const std::size_t      shared = std::min(type.size(), want.size());
+        const auto             head   = want.substr(0, shared);
+        if (head.empty() || !std::equal(head.begin(), head.end(), type.begin(), same_letter)) {
+            continue;
+        }
+        if (one != nullptr) {
+            return nullptr;
+        }
+        one = &e;
+    }
+    return one;
 }
 
 // The header is written only when it changes: a configure must not rebuild everything.
@@ -104,9 +130,11 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
-        return fail("MK_GPU=" + std::string(mode) +
-                    " is not a GPU this build knows, nor detect or detected: add its type to "
-                    "src/config/gpu_catalogue.hpp.");
+        const Entry* guess = meant(mode);
+        return fail("MK_GPU=" + std::string(mode) + " is not a GPU this build knows, nor detect or detected.",
+                    guess != nullptr
+                        ? "Did you mean -DMK_GPU=" + std::string(guess->type) + ", whose name starts with it?\n"
+                        : "A card with no type here is a type in src/config/gpu_catalogue.hpp.\n");
     }
 
     int        devices = 0;

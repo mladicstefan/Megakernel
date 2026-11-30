@@ -34,7 +34,14 @@ execute_process(COMMAND ${gpu_probe} ${MK_GPU} ${GEN_DIR}/build_gpu.hpp
   RESULT_VARIABLE gpu_exit OUTPUT_VARIABLE gpu_line ERROR_VARIABLE gpu_error)
 if(NOT gpu_exit EQUAL 0)
   string(STRIP "${gpu_error}" gpu_error)
-  message(FATAL_ERROR "${gpu_error}")
+  # A value this configure rejects must not stay in the cache. -D writes it there before this
+  # file runs, and CMake flushes the cache even when the configure aborts, so a rejected value
+  # left behind is what every later configure of this directory reads back - including one
+  # that names no GPU at all and wants the default. The same for MK_N_CTX and MODEL_GGUF below.
+  unset(MK_GPU CACHE)
+  message(FATAL_ERROR "${gpu_error}\nThe rejected MK_GPU is not left in "
+    "${CMAKE_BINARY_DIR}/CMakeCache.txt: reconfigure without it for the default, detect, or "
+    "with the type you meant.")
 endif()
 if(NOT gpu_line MATCHES "^([A-Za-z0-9_]+) ([0-9]+) (.*)\n$")
   message(FATAL_ERROR "gpu_probe printed '${gpu_line}'")
@@ -91,7 +98,10 @@ set(MK_N_CTX 4096 CACHE STRING "The most positions the KV cache holds")
 string(LENGTH "${MK_N_CTX}" mk_n_ctx_digits)
 if(NOT MK_N_CTX MATCHES "^[1-9][0-9]*$" OR mk_n_ctx_digits GREATER 10
    OR MK_N_CTX GREATER 4294967295)
-  message(FATAL_ERROR "MK_N_CTX=${MK_N_CTX} is not a positive integer below 2^32: it is the "
+  # The value, kept because dropping the cache entry below is what empties MK_N_CTX.
+  set(rejected "${MK_N_CTX}")
+  unset(MK_N_CTX CACHE)  # see MK_GPU above: a rejected value must not outlive this configure
+  message(FATAL_ERROR "MK_N_CTX=${rejected} is not a positive integer below 2^32: it is the "
     "most positions the KV cache holds")
 endif()
 message(STATUS "MK_N_CTX: ${MK_N_CTX}")
@@ -188,6 +198,7 @@ if(MODEL_GGUF)
   execute_process(COMMAND ${arch_probe} ${MODEL_GGUF} RESULT_VARIABLE arch_exit
     OUTPUT_VARIABLE MODEL_ARCH ERROR_VARIABLE arch_error)
   if(NOT arch_exit EQUAL 0)
+    unset(MODEL_GGUF CACHE)  # see MK_GPU above: a rejected value must not outlive this configure
     message(FATAL_ERROR "MODEL_GGUF: ${arch_error}")
   endif()
   message(STATUS "MODEL_GGUF architecture: '${MODEL_ARCH}'")
@@ -337,6 +348,15 @@ set_tests_properties(gpu_probe.names_a_gpu_that_is_not_here PROPERTIES
 add_test(NAME gpu_probe.refuses_an_unknown_gpu COMMAND gpu_probe Rtx9999 ${gpu_probe_header})
 set_tests_properties(gpu_probe.refuses_an_unknown_gpu PROPERTIES PASS_REGULAR_EXPRESSION
   "MK_GPU=Rtx9999 is not a GPU this build knows.*one of: Rtx4070TiSuper, Rtx5070")
+# A name that starts the one way it does gets the type it probably meant; a name that fits two
+# types gets no guess.
+add_test(NAME gpu_probe.names_the_type_a_typo_means COMMAND gpu_probe Rtx4070ti ${gpu_probe_header})
+set_tests_properties(gpu_probe.names_the_type_a_typo_means PROPERTIES PASS_REGULAR_EXPRESSION
+  "Did you mean -DMK_GPU=Rtx4070TiSuper")
+add_test(NAME gpu_probe.guesses_nothing_when_two_types_fit COMMAND gpu_probe Rtx ${gpu_probe_header})
+set_tests_properties(gpu_probe.guesses_nothing_when_two_types_fit PROPERTIES
+  PASS_REGULAR_EXPRESSION "MK_GPU=Rtx is not a GPU this build knows"
+  FAIL_REGULAR_EXPRESSION "Did you mean")
 add_test(NAME gpu_probe.no_device_is_one_message COMMAND gpu_probe detect ${gpu_probe_header})
 set_tests_properties(gpu_probe.no_device_is_one_message PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=" PASS_REGULAR_EXPRESSION
