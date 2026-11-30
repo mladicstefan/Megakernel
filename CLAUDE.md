@@ -92,6 +92,10 @@ cmake -S . -B build && cmake --build build -j && ctest --test-dir build
 - **Context cap:** `-DMK_N_CTX=<n>` (default 4096) is the most positions the KV cache holds,
   and `EngineConfig::n_ctx` is the smaller of it and the model's `context_length`. A value
   that is not a positive integer below 2^32 stops the configure with one message.
+- **A rejected value does not stay:** a configure that rejects `MK_GPU`, `MK_N_CTX` or
+  `MODEL_GGUF` drops it from the build directory's cache, so the next configure of that
+  directory takes the default rather than the rejected value. A rejected `MK_GPU` that looks
+  like a catalogue type names it.
 - **Sanitizers:** use a separate build directory with `-DENABLE_SANITIZERS=ON` (ASan and
   UBSan, host code only; use `compute-sanitizer` for kernels).
 - **Offline configure of a new build directory:** reuse the fetched sources with

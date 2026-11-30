@@ -38,14 +38,24 @@ exactly the steps they affect.
   numbers (`blocks_per_sm` unmeasured), and builds the same megakernel instructions.
   `-DMK_GPU=Rtx5070` asks no device and prints `120`. An unknown `MK_GPU`, or `detect`
   with no usable device (`CUDA_VISIBLE_DEVICES=`), stops the configure with one message
-  that names `-DMK_GPU=<type>` and lists the catalogue. `CMAKE_CUDA_ARCHITECTURES` is
+  that names `-DMK_GPU=<type>` and lists the catalogue. A rejected `MK_GPU` that starts
+  exactly one type's name, ignoring case, adds the type it probably meant (`Rtx4070ti` →
+  `Did you mean -DMK_GPU=Rtx4070TiSuper, whose name starts with it?`); one that fits two
+  types (`Rtx`) gets no guess; see also `build-rejected-value`. `CMAKE_CUDA_ARCHITECTURES` is
   ignored; a `-arch` in `CMAKE_CUDA_FLAGS` fails to compile with `nvcc compiles device code
   for another CUDA architecture than MK_GPU's cuda_arch`.
+- `build-rejected-value`: a configure that rejects `MK_GPU`, `MK_N_CTX` or `MODEL_GGUF` drops
+  the value from that directory's `CMakeCache.txt` and says so, because `-D` writes a value to
+  the cache before anything validates it and CMake flushes the cache even when the configure
+  aborts. Reconfiguring that directory without the flag then takes the default: for `MK_GPU`,
+  `detect`, and the configure prints `MK_GPU: detect, selects Rtx4070TiSuper`.
 - `build-n-ctx`: configuring prints `MK_N_CTX: 4096`. `-DMK_N_CTX=1024` builds a
   `forward` whose `--generate 2000` exits 1 with `2013 positions are more than the 1024
   this build's KV cache holds`. A value that is not a positive integer below 2^32 (`abc`,
   `0`, `-5`, `1.5`, `4294967296`) stops the configure with `MK_N_CTX=<value> is not a
-  positive integer below 2^32: it is the most positions the KV cache holds`.
+  positive integer below 2^32: it is the most positions the KV cache holds`, and drops the
+  value from that directory's cache (see `build-rejected-value`), so reconfiguring that
+  directory without it prints `MK_N_CTX: 4096`.
 
 ## How to get to it (user POV)
 
@@ -100,6 +110,13 @@ Preconditions:
   directory, and expect the messages above. In a scratch copy, set `Rtx4070TiSuper::sms` in
   `src/config/gpu_catalogue.hpp` to 64: the configure passes and the build stops with
   `gpu_catalogue.hpp's Rtx4070TiSuper::sms is not the 66 this machine's GPU reports`.
+- **Rejected value.** Configure a directory by hand with `-DMK_GPU=Rtx4070ti`: expect the
+  `Did you mean -DMK_GPU=Rtx4070TiSuper` line and, in the same message, that the value is not
+  left in that directory's `CMakeCache.txt` (`grep -c '^MK_GPU' <dir>/CMakeCache.txt` is 0, and
+  ctest's `gpu_probe.*` tests cover the messages). Reconfigure that directory with no
+  `MK_GPU`: expect `MK_GPU: detect, selects Rtx4070TiSuper`. Before the fix the typo'd value
+  stayed in the cache, and every later configure of that directory failed on it — including
+  one that named no GPU at all.
 - **Context cap.** Configure a second directory by hand with `-DMK_N_CTX=1024` and build
   `forward`: expect `build-n-ctx`'s refusal. Configure with `-DMK_N_CTX=abc` and
   `-DMK_N_CTX=0` and expect its message.
