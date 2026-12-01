@@ -4,12 +4,38 @@
 #include <string_view>
 
 // The GPUs a build can be compiled for, one hand-written type each, and the rule that finds
-// which of them the driver's name for a card is. A GPU type holds the card's facts only: how
-// many blocks the megakernel runs on an SM is the build's choice (EngineConfig), within the
-// range the megakernel derives (Grid in megakernel/phases.hpp). Apart from gpu.hpp so that the
-// configure-time probe (apps/gpu_probe) can include it without a BuildGpu. nvcc compiles this
-// header: C++20 only.
+// which of them the driver's name for a card is. A GPU type holds the card's facts and its
+// prices, each price with its source: how many blocks the megakernel runs on an SM is the
+// build's choice (EngineConfig), within the range the megakernel derives (Grid in
+// megakernel/phases.hpp). Apart from gpu.hpp so that the configure-time probe (apps/gpu_probe)
+// can include it without a BuildGpu. nvcc compiles this header: C++20 only.
 namespace mk {
+// Where a price comes from, from the strongest to the weakest. Unmeasured: there is no value.
+enum class Source : unsigned char { Measured, Specification, Estimated, Unmeasured };
+// A price: bytes per second for a rate, seconds for an event.
+struct Rate {
+    double value;
+    Source source;
+};
+inline constexpr Rate unmeasured{0, Source::Unmeasured};
+
+// What megakernel/cost.hpp prices a step with. No proof and no schedule reads a price, so a
+// GPU whose prices are unmeasured builds the same kernel and only has no prediction.
+template <class G>
+concept CostModel = requires {
+    { G::dram_peak } -> std::convertible_to<Rate>; // the DRAM's peak read rate
+    { G::dram } -> std::convertible_to<Rate>;      // the rate a kernel that only reads reaches
+    { G::barrier } -> std::convertible_to<Rate>;   // one grid barrier
+    // What the perf gate allows a step past cost.hpp's prediction: the time the model does not
+    // see, calibrated by a measurement.
+    { G::gate_residual } -> std::convertible_to<Rate>;
+};
+// The prices of a GPU nobody has measured: Rtx5070's, and the probe's DetectedGpu's.
+struct UnmeasuredPrices {
+    static constexpr Rate dram_peak = unmeasured, dram = unmeasured, barrier = unmeasured,
+                          gate_residual = unmeasured;
+};
+
 // Who a GPU is.
 template <class G>
 concept GpuIdentity = requires {
@@ -48,11 +74,28 @@ struct Rtx4070TiSuper {
     static constexpr unsigned      threads_per_sm            = 1536;
     static constexpr unsigned      max_blocks_per_sm         = 24;
     static constexpr unsigned      max_dynamic_shared_bytes  = 101376;
+
+    // docs/PLAN.md's nominal rate: 21 Gb/s a pin on a 256-bit bus, by the card's specification.
+    // Not read from the driver: cudaDevAttrMemoryClockRate and cudaDevAttrGlobalMemoryBusWidth
+    // would give it.
+    static constexpr Rate dram_peak{672e9, Source::Specification};
+    // The checksum kernel's read rate (ROADMAP.md; 626 GB/s again on 2026-12-01).
+    static constexpr Rate dram{623e9, Source::Measured};
+    // An upper bound: the launch, the token read-back and all 170 barriers of a Qwen3-0.6B
+    // step took 0.14 ms together (ROADMAP.md, measured by switching parts off).
+    static constexpr Rate barrier{0.14e-3 / 170, Source::Measured};
+    // On 2026-12-01 the gate measured 2.263 ms a step (median of 3, 2.263 to 2.273) where
+    // cost.hpp predicts 2.066 ms: 0.197 ms the model does not see, plus the 0.06 ms of noise
+    // the gate allowed over its baseline before (2.33 ms against 2.269).
+    // shortcut: calibrated with Qwen3-0.6B BF16 alone; calibrate again for another model.
+    static constexpr Rate gate_residual{0.26e-3, Source::Measured};
 };
-static_assert(GpuSpec<Rtx4070TiSuper>);
+static_assert(GpuSpec<Rtx4070TiSuper> && CostModel<Rtx4070TiSuper>);
+static_assert(Rtx4070TiSuper::dram.value <= Rtx4070TiSuper::dram_peak.value,
+              "a measured read rate above the peak contradicts one of them");
 
 // No such card has been run: everything but the SM count and the architecture is unmeasured.
-struct Rtx5070 {
+struct Rtx5070 : UnmeasuredPrices {
     static constexpr const char*   name      = "RTX 5070";
     static constexpr unsigned      sms       = 48;
     static constexpr unsigned      cuda_arch = 120;
@@ -69,7 +112,7 @@ struct Rtx5070 {
     // Unmeasured: the guide's 99 KB per block, as above.
     static constexpr unsigned max_dynamic_shared_bytes = 101376;
 };
-static_assert(GpuSpec<Rtx5070>);
+static_assert(GpuSpec<Rtx5070> && CostModel<Rtx5070>);
 
 // Every type above, for the probe: a GPU type is added here and nowhere else.
 #define MK_GPU_CATALOGUE(X) X(Rtx4070TiSuper) X(Rtx5070)

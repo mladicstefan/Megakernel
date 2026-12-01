@@ -90,7 +90,11 @@ One feature, one branch, one commit each, in this order. Every step passes the g
 **The gate:** warning-free builds, the whole ctest, and for a step that touches the kernel:
 the same register count (123), no spills, the same shared memory (23,008 bytes), a SASS
 instruction count within 1% of 5,848, and a median of at most 2.33 ms per step over three
-runs of `forward --megakernel --generate 128`.
+runs of `forward --megakernel --generate 128`. Since `docs/FUSION.md`'s feature 13 the speed
+limit comes from the build: the `cost` tool prints the cost model's floor and prediction for
+the same positions, and the gate fails when the median passes the prediction plus the GPU's
+`gate_residual` (2.326 ms for Qwen3-0.6B BF16 on the RTX 4070 Ti SUPER) or falls under the
+floor.
 
 | # | Step | Opens |
 |---|---|---|

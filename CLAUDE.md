@@ -26,8 +26,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `EngineConfig<Model, Gpu>`), `build.hpp` (`BuildModel` and `BuildConfig`, what this build
   names; only a build with a decoder has them), `model_spec.hpp` (`ModelSpec`, what a
   decoder needs from a model, and `ModelMatrices`, its matrices as typed handles),
-  `gpu_catalogue.hpp` (GPUs as types, facts only: who each is,
-  what it holds, the driver's per-SM limits; the rule that matches a driver's name to one),
+  `gpu_catalogue.hpp` (GPUs as types: who each is,
+  what it holds, the driver's per-SM limits, and its prices, each a `Rate` with its `Source`,
+  unmeasured where nobody measured; the rule that matches a driver's name to one),
   `gpu.hpp` (`BuildGpu`, the one this build is for), `kv_format.hpp` (KV cache formats as types),
   `weight_format.hpp` (weight formats as types: the `WeightFormat` concept, the registry
   `FormatOf<DType>`, and `Matrix`, a tensor handle whose type is its format and shape),
@@ -46,10 +47,12 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `schedule.hpp` (the row split, the capacity proofs the kernel asserts and the range of
   blocks per SM a GPU type allows, as constexpr functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
-  minimum; a launch's barriers, shared memory and state bytes, derived from the effects),
-  `phases.hpp` (the megakernel's buffers, its phases' effects and a decode step's schedule:
-  the one description of what each phase touches; `megakernel.cu` defines what each runs;
-  and `Grid`, the configuration's preferred blocks per SM moved into the range that fits).
+  minimum; a launch's barriers, shared memory, state bytes and traffic, derived from the
+  effects), `phases.hpp` (the megakernel's buffers, its phases' effects and matrices and a
+  decode step's schedule: the one description of what each phase touches; `megakernel.cu`
+  defines what each runs; and `Grid`, the configuration's preferred blocks per SM moved into
+  the range that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,
+  and merge dominance; the kernel includes none of it).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
   checked against), `compare.hpp`.
 - `src/decode/`: `greedy.hpp` (token IDs in, token IDs out), `positions.hpp` (the position
@@ -61,12 +64,14 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `general.architecture`, or with `--header-hash` the header hash that keys test fixtures;
   CMake runs it at configure time. `apps/gpu_probe/main.cu`: asks the
   CUDA runtime for the GPU and writes `build_gpu.hpp`; CMake runs it at configure time.
+  `apps/cost/main.cpp`: prints the build's floor and prediction for a decode, and checks a
+  measurement against them; host code, built with `forward`, run by the perf gate.
 - `tools/reference/`: the llama.cpp harness that makes the dumps (its own CMake project).
 - `tests/`: `gguf/reader_test.cpp` and `gguf/emitter_test.cpp` (one gtest binary,
   `reader_test`); `weights/checksum_test.cpp`, `base/numeric_test.cpp`,
   `reference/compare_test.cpp`, `decode/positions_test.cpp`,
   `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
-  `megakernel/phases_test.cpp`, `config/model_spec_test.cpp`,
+  `megakernel/phases_test.cpp`, `megakernel/cost_test.cpp`, `config/model_spec_test.cpp`,
   `config/gpu_catalogue_test.cpp` and `config/weight_format_test.cpp` (one binary,
   `host_test`); `megakernel/neg/*.cpp` (schedules and grids that must fail to compile, each
   with the message ctest's `effects.*` and `grid.*` tests match);
@@ -142,8 +147,10 @@ cmake -S . -B build && cmake --build build -j && ctest --test-dir build
   `static_assert`.
 - No bare number in a kernel. Each has one owner: derived from the model or the GPU, a
   platform constant in `src/config/platform.hpp`, a named member of a configuration type
-  with a comment that says what it is (and what was measured), or a definition that stays
-  (a hash constant, BF16's bit layout).
+  with a comment that says what it is (and what was measured), a price on a GPU type (a
+  `Rate` whose `Source` says measured, specification, estimated or unmeasured, and a comment
+  that names the measurement), or a definition that stays (a hash constant, BF16's bit
+  layout).
 - Structs with public fields and member functions. No virtual, no inheritance for
   polymorphism, no exceptions (use `std::expected`), no `std::function` or `shared_ptr`.
   Templates and concepts where they earn it.

@@ -36,33 +36,66 @@ constexpr unsigned attention_members(unsigned blocks) {
 
 // The buffers the phases use, as the types their effects name.
 namespace buf {
-// Device memory, written and read within a step.
+// Device memory, written and read within a step. A buffer that every block reads whole states
+// its bytes, which effects.hpp counts as read again.
+template <MegakernelConfig C>
 struct Residual { // the stream entering the layer: the embedding or the layer before wrote it
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * C::Model::n_embd;
+    }
 };
+template <MegakernelConfig C>
 struct Qcur {
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kQ<C>;
+    }
 };
+template <MegakernelConfig C>
 struct Kcur {
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kKvPerPos<C>;
+    }
 };
+template <MegakernelConfig C>
 struct Vcur {
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kKvPerPos<C>;
+    }
 };
 struct Partials { // each block's part of the attention softmax
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
 };
+template <MegakernelConfig C>
 struct KqvOut {
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kQ<C>;
+    }
 };
+template <MegakernelConfig C>
 struct FfnInp {
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * C::Model::n_embd;
+    }
 };
+template <MegakernelConfig C>
 struct FfnSwiglu {
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * C::Model::n_ff;
+    }
 };
+template <MegakernelConfig C>
 struct LayerOut { // l_out: the stream entering the next layer
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * C::Model::n_embd;
+    }
 };
 struct ResultOutput { // the logits
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
@@ -172,18 +205,22 @@ template <class B>
 using Fill = fusion::Wr<B, fusion::PerBlock>;
 
 // A phase is a type: what every block does between two barriers. effects says what it
-// touches, and how the grid splits each buffer, for configuration C. megakernel.cu's
+// touches, and how the grid splits each buffer, for configuration C; weights, the bytes of the
+// matrices whose rows its warps split, each streamed once a step. megakernel.cu's
 // run(phase, step) does the work.
 
 // Q, K and V of the normed residual stream.
 struct QkvPhase {
     // Every block norms the whole stream; the grid's warps split each matrix's rows.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Residual>,
-                                    fusion::Wr<buf::Qcur, fusion::Rows<kQ<C>>>,
-                                    fusion::Wr<buf::Kcur, fusion::Rows<kKvPerPos<C>>>,
-                                    fusion::Wr<buf::Vcur, fusion::Rows<kKvPerPos<C>>>,
+    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>,
+                                    fusion::Wr<buf::Qcur<C>, fusion::Rows<kQ<C>>>,
+                                    fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
+                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>,
                                     Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights =
+        fusion::matrix_bytes<typename C::Model::Q, typename C::Model::K, typename C::Model::V>;
 };
 
 // Every block sums its part of the softmax of one KV head's query heads.
@@ -191,71 +228,91 @@ struct AttentionPartPhase {
     // Every member of a KV head reads its heads of Q, K and V and its cached positions; the
     // first member, block kv_head, appends this position to the cache.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Qcur>, fusion::Rd<buf::Kcur>,
-                                    fusion::Rd<buf::Vcur>, fusion::Rd<buf::KvCache<C>>,
+    using effects = fusion::Effects<fusion::Rd<buf::Qcur<C>>, fusion::Rd<buf::Kcur<C>>,
+                                    fusion::Rd<buf::Vcur<C>>, fusion::Rd<buf::KvCache<C>>,
                                     fusion::Up<buf::KvCache<C>, fusion::Units<C::Model::n_head_kv>>,
                                     fusion::Wr<buf::Partials, fusion::PerBlock>,
                                     Fill<buf::AttnQ<C>>, Fill<buf::AttnK<C>>, Fill<buf::AttnV<C>>,
                                     Fill<buf::WarpMax<C>>, Fill<buf::WarpSum<C>>,
                                     Fill<buf::WarpAcc<C>>, Fill<buf::Scratch>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = 0;
 };
 
 // One block per KV head merges the parts into kqv_out.
 struct AttentionMergePhase {
-    // Block kv_head reads its members' partials and writes its query heads.
+    // Block kv_head reads its members' partials, unit kv_head, and writes its query heads.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Partials>,
-                                    fusion::Wr<buf::KqvOut, fusion::Units<C::Model::n_head_kv>>,
+    using effects = fusion::Effects<fusion::Rd<buf::Partials, fusion::Units<C::Model::n_head_kv>>,
+                                    fusion::Wr<buf::KqvOut<C>, fusion::Units<C::Model::n_head_kv>>,
                                     Fill<buf::MergeMax<C>>, Fill<buf::MergeSum<C>>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = 0;
 };
 
 // The output projection, added to the residual stream.
 struct OutputPhase {
     // A warp adds the stream's rows it writes.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::KqvOut>,
-                                    fusion::Rd<buf::Residual, fusion::Rows<C::Model::n_embd>>,
-                                    fusion::Wr<buf::FfnInp, fusion::Rows<C::Model::n_embd>>,
+    using effects = fusion::Effects<fusion::Rd<buf::KqvOut<C>>,
+                                    fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
+                                    fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
                                     Fill<buf::Xs<C>>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename C::Model::O>;
 };
 
 // Gate and up of the normed stream, through SwiGLU. A warp does both rows.
 struct FfnPhase {
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::FfnInp>,
-                                    fusion::Wr<buf::FfnSwiglu, fusion::Rows<C::Model::n_ff>>,
+    using effects = fusion::Effects<fusion::Rd<buf::FfnInp<C>>,
+                                    fusion::Wr<buf::FfnSwiglu<C>, fusion::Rows<C::Model::n_ff>>,
                                     Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights =
+        fusion::matrix_bytes<typename C::Model::Gate, typename C::Model::Up>;
 };
 
 // Down, added to the residual stream.
 struct DownPhase {
     // A warp adds the rows of ffn_inp it writes to l_out.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::FfnSwiglu>,
-                                    fusion::Rd<buf::FfnInp, fusion::Rows<C::Model::n_embd>>,
-                                    fusion::Wr<buf::LayerOut, fusion::Rows<C::Model::n_embd>>,
+    using effects = fusion::Effects<fusion::Rd<buf::FfnSwiglu<C>>,
+                                    fusion::Rd<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
+                                    fusion::Wr<buf::LayerOut<C>, fusion::Rows<C::Model::n_embd>>,
                                     Fill<buf::Xs<C>>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename C::Model::Down>;
 };
 
 // The phases before and after the layers, which the kernel runs inline. The embedding row, by
 // block 0.
 struct EmbedPhase {
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Wr<buf::Residual, fusion::One>>;
+    using effects = fusion::Effects<fusion::Wr<buf::Residual<C>, fusion::One>>;
+    // shortcut: its one row of the embedding (2 KB for Qwen3-0.6B) is left out, as are the
+    // norms' weights; count them when a model's are large enough to matter.
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = 0;
 };
 // The logits of the normed stream, and each block's best one.
 struct LogitsPhase {
     template <MegakernelConfig C>
     using effects =
-        fusion::Effects<fusion::Rd<buf::LayerOut>, Fill<buf::Xs<C>>, Fill<buf::Scratch>,
+        fusion::Effects<fusion::Rd<buf::LayerOut<C>>, Fill<buf::Xs<C>>, Fill<buf::Scratch>,
                         fusion::Wr<buf::ResultOutput, fusion::Rows<C::Model::n_vocab>>,
                         Fill<buf::WarpLogit>, Fill<buf::WarpToken>,
                         fusion::Wr<buf::Best, fusion::PerBlock>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename C::Model::Output>;
 };
 // Block 0 picks the step's token from the blocks' best.
 struct PickPhase {
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Best>, fusion::Wr<buf::Token, fusion::One>>;
+    using effects =
+        fusion::Effects<fusion::Rd<buf::Best, fusion::One>, fusion::Wr<buf::Token, fusion::One>>;
+    template <MegakernelConfig C>
+    static constexpr std::uint64_t weights = 0;
 };
 
 // The schedule of one layer: its phases, in the order every block runs them. To swap a
@@ -267,10 +324,14 @@ struct PhaseList {
 using LayerPhases = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
                               FfnPhase, DownPhase>;
 
-// A phase as effects.hpp's proofs take it: its effects for configuration C.
+// A phase as effects.hpp's proofs take it: its effects for configuration C, and its weights,
+// asked only of a model with matrix handles.
 template <class P, MegakernelConfig C>
 struct PhaseOp {
     using effects = typename P::template effects<C>;
+    static constexpr std::uint64_t weight_bytes() {
+        return P::template weights<C>;
+    }
 };
 // A layer's phases as ops, each followed by the barrier the kernel runs after it.
 template <MegakernelConfig C, class... Ps>
