@@ -46,20 +46,19 @@ struct BF16 {
     static constexpr unsigned block_weights = 1;
     static constexpr unsigned step          = RowDot8::step;
     static constexpr unsigned alignment     = RowDot8::alignment;
+    MK_HOST_DEVICE static float weight(const Block* row, unsigned i) {
+        return bf16_to_float(row[i]);
+    }
 #ifdef __CUDACC__
     template <unsigned Cols>
     __device__ static float dot(const Block* row, const float* xs) {
         return RowDot8::dot<Cols>(row, xs);
     }
-    __device__ static float weight(const Block* row, unsigned i) {
-        return bf16_to_float(row[i]);
-    }
 #else
     // Host code can name the format, so the type is a WeightFormat there too, but only device
-    // code can read a weight.
+    // code can run a warp's dot product.
     template <unsigned Cols>
     static float dot(const Block* row, const float* xs);
-    static float weight(const Block* row, unsigned i);
 #endif
 };
 template <>

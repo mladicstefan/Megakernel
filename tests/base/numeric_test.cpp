@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdfloat>
 
 #include <gtest/gtest.h>
 
@@ -54,4 +55,32 @@ TEST(Bf16, BitsAreTheTopHalfOfTheRoundedFloat) {
     EXPECT_EQ(mk::float_to_bf16(1.0f), 0x3f80);
     EXPECT_EQ(mk::float_to_bf16(from_bits(0x3f808001)), 0x3f81);
     EXPECT_EQ(mk::bf16_to_float(mk::float_to_bf16(-2.0f)), -2.0f);
+}
+
+TEST(Half, WidensExactly) {
+    EXPECT_EQ(mk::half_to_float(0x3c00), 1.0f);
+    EXPECT_EQ(mk::half_to_float(0xc100), -2.5f);
+    EXPECT_EQ(mk::half_to_float(0x2e66), 0.0999755859375f); // the half nearest 0.1
+    EXPECT_EQ(mk::half_to_float(0x7bff), 65504.0f);         // the largest half
+    EXPECT_EQ(mk::half_to_float(0x0400), 0x1p-14f);         // the smallest normal half
+    EXPECT_EQ(mk::half_to_float(0x03ff), 0x1.ff8p-15f);     // the largest subnormal half
+    EXPECT_EQ(mk::half_to_float(0x8001), -0x1p-24f);        // the smallest subnormal half
+    EXPECT_EQ(bits(mk::half_to_float(0x0000)), 0x00000000u);
+    EXPECT_EQ(bits(mk::half_to_float(0x8000)), 0x80000000u);
+    EXPECT_EQ(mk::half_to_float(0x7c00), std::numeric_limits<float>::infinity());
+    EXPECT_EQ(mk::half_to_float(0xfc00), -std::numeric_limits<float>::infinity());
+    EXPECT_TRUE(std::isnan(mk::half_to_float(0x7e00)));
+}
+
+// Every one of the 65,536 halves widens as the compiler's own half type does.
+TEST(Half, AgreesWithTheCompilersHalfOnEveryValue) {
+    for (std::uint32_t h = 0; h <= 0xffff; ++h) {
+        const auto  half   = static_cast<std::uint16_t>(h);
+        const float wanted = static_cast<float>(std::bit_cast<std::float16_t>(half));
+        if (std::isnan(wanted)) {
+            EXPECT_TRUE(std::isnan(mk::half_to_float(half))) << h;
+        } else {
+            EXPECT_EQ(bits(mk::half_to_float(half)), bits(wanted)) << h;
+        }
+    }
 }

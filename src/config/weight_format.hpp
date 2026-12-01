@@ -10,8 +10,8 @@
 // Weight formats as types, and a matrix of the file as a typed handle. A format owns the block
 // layout of one GGUF dtype and the row kernel that reads it, so the decoders are written
 // against the format of each matrix and never against a weight's bits. A new format is a
-// header that defines the type and registers it (config/format_bf16.hpp). nvcc compiles this
-// header: C++20 only.
+// header that defines the type and registers it (config/format_bf16.hpp), and its line in
+// config/formats.hpp. nvcc compiles this header: C++20 only.
 namespace mk {
 #ifdef __CUDACC__
 // The sum of v over the warp's lanes. Every lane gets it.
@@ -27,7 +27,7 @@ __device__ inline float warp_sum(float v) {
 // of them. F::dot<Cols>(row, xs) is the dot product of the Cols weights at row with xs,
 // computed by one whole warp. Every lane gets the result. Cols is a multiple of F::step, and
 // row starts on a multiple of F::alignment bytes. F::weight(row, i) is weight i of the row,
-// for one thread.
+// for one thread, on the device or the host, so a host test can check a format's decode.
 template <class F>
 concept WeightFormat = requires(const typename F::Block* row, const float* xs, unsigned i) {
     { F::dtype } -> std::convertible_to<DType>;
