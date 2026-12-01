@@ -26,11 +26,9 @@ template <MegakernelConfig C>
 constexpr unsigned kMembers = attention_members<C>(Grid<C>::blocks);
 
 // What a step holds and waits for, from the phases' declarations: a block's static shared
-// memory, the State buffers' bytes per position (the KV cache), and the barriers.
+// memory and the barriers.
 template <MegakernelConfig C>
 constexpr std::uint64_t kSharedBytes = fusion::shared_bytes(StepOps<C>{}, shape_of<C>);
-template <MegakernelConfig C>
-constexpr std::uint64_t kStateBytesPerPos = fusion::state_bytes_per_position(StepOps<C>{});
 template <MegakernelConfig C>
 constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
 
@@ -555,13 +553,15 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
                   "the megakernel's static shared memory for this model is more than the 48 KB "
                   "CUDA gives a block: its widest vector or its threads (n_head / n_head_kv * "
                   "head_dim) are too many for this kernel");
-    // shortcut: counts the weights and the State buffers (the KV cache) only, not the traces,
-    // the RoPE table or what the driver and other processes hold; count them when a build
-    // comes within 1 GB.
-    static_assert(fits_device_memory(weights_size, kStateBytesPerPos<C>, C::n_ctx,
-                                     C::Gpu::device_memory),
-                  "the weights and a KV cache of n_ctx positions do not fit in the GPU's device "
-                  "memory: lower n_ctx");
+    // shortcut: counts the weights and the State buffers (KV caches, recurrent states) only,
+    // not the traces, the RoPE table or what the driver and other processes hold; count them
+    // when a build comes within 1 GB.
+    static_assert(fits_device<C>(weights_size, 0),
+                  "the weights and the state of a fixed size do not fit in the GPU's device "
+                  "memory");
+    static_assert(fits_device<C>(weights_size, C::n_ctx),
+                  "the weights, the state of a fixed size and a KV cache of n_ctx positions do "
+                  "not fit in the GPU's device memory: lower n_ctx");
     static_assert(within_context_length(C::n_ctx, M::context_length),
                   "n_ctx is more positions than the model's context_length: lower n_ctx");
     constexpr unsigned kBlocks        = Grid<C>::blocks;
@@ -584,8 +584,11 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     barrier<C>(sync, arrived += kBlocks);
 
     const float* x = in->embd; // the residual stream
-    for_each_layer(typename M::Runs{}, [&]<class B>(std::type_identity<B>, unsigned l) {
-        const std::size_t cache = std::size_t{l} * C::n_ctx * kKvPerPos<C>;
+    for_each_layer(typename M::Runs{}, [&]<class R>(std::type_identity<R>, unsigned l) {
+        using B = typename R::kind;
+        // The layer's slot of the KV cache: l itself when every kind declares the cache.
+        const std::size_t slot  = l - R::first + first_slot<C, buf::KvCache<C>, R>;
+        const std::size_t cache = slot * C::n_ctx * kKvPerPos<C>;
         const Step<C, B>  s{base,     &offsets.layer[l], &in->layers[l], &out->layers[l],
                             x,        k_cache + cache,   v_cache + cache, rope,
                             pos,      partials,          xs,              scratch};

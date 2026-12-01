@@ -370,6 +370,35 @@ auto step_ops(LayerRuns<Rs...>) -> fusion::Launch<
 template <MegakernelConfig C>
 using StepOps = decltype(step_ops<C>(typename C::Model::Runs{}));
 
+// A State buffer S has a slot for each layer whose kind declares it, in layer order: the slots
+// of the runs before layer `first`, then its run's. Layer l of run R has slot
+// first_slot<C, S, R> + (l - R::first), a constant apart from l: l itself when every kind
+// declares S.
+template <MegakernelConfig C, class S, class... Rs>
+constexpr std::uint32_t slots_before(LayerRuns<Rs...>, std::uint32_t first) {
+    return (std::uint32_t{0} + ... +
+            (Rs::first < first && fusion::touches<S, LayerOps<C, typename Rs::kind>> ? Rs::count
+                                                                                     : 0));
+}
+template <MegakernelConfig C, class S, class R>
+constexpr std::uint32_t first_slot = slots_before<C, S>(typename C::Model::Runs{}, R::first);
+// The slots of S: the layers whose kind declares it.
+template <MegakernelConfig C, class S>
+constexpr std::uint32_t slots = slots_before<C, S>(typename C::Model::Runs{}, C::Model::n_layer);
+
+// What every slot of a step's State buffers holds: of a fixed size, and per position.
+template <MegakernelConfig C>
+constexpr std::uint64_t kStateBytesFixed = fusion::state_bytes_fixed(StepOps<C>{});
+template <MegakernelConfig C>
+constexpr std::uint64_t kStateBytesPerPos = fusion::state_bytes_per_position(StepOps<C>{});
+// Whether weights of weight_bytes, the State buffers of a fixed size and n_ctx positions of
+// those that grow with them fit in the device memory of C's GPU. The kernel asserts it.
+template <MegakernelConfig C>
+MK_HOST_DEVICE constexpr bool fits_device(std::uint64_t weight_bytes, std::uint64_t n_ctx) {
+    return fits_device_memory(weight_bytes, kStateBytesFixed<C>, kStateBytesPerPos<C>, n_ctx,
+                              C::Gpu::device_memory);
+}
+
 // The megakernel's grid for configuration C: blocks of the threads every phase of every kind
 // accepts and, on every SM of its GPU, the blocks per SM C prefers, moved into the range its
 // model allows there. Here, not in config.hpp, because both come from the phases above.

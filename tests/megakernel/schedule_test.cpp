@@ -200,22 +200,49 @@ constexpr std::uint64_t kKvBytesPerPos = 2 * 28 * kKvPerPos * 2; // K and V, 28 
 constexpr std::uint64_t kDeviceMemory  = 16764764160;
 
 TEST(DeviceMemory, QwenFitsUpTo133068Positions) {
-    EXPECT_TRUE(mk::fits_device_memory(kWeightBytes, kKvBytesPerPos, 4096, kDeviceMemory));
-    EXPECT_TRUE(mk::fits_device_memory(kWeightBytes, kKvBytesPerPos, 65536, kDeviceMemory));
+    EXPECT_TRUE(mk::fits_device_memory(kWeightBytes, 0, kKvBytesPerPos, 4096, kDeviceMemory));
+    EXPECT_TRUE(mk::fits_device_memory(kWeightBytes, 0, kKvBytesPerPos, 65536, kDeviceMemory));
     // 1,503,395,840 + 133,068 * 114,688 is below 16,764,764,160, one more position is above.
-    EXPECT_TRUE(mk::fits_device_memory(kWeightBytes, kKvBytesPerPos, 133068, kDeviceMemory));
-    EXPECT_FALSE(mk::fits_device_memory(kWeightBytes, kKvBytesPerPos, 133069, kDeviceMemory));
-    EXPECT_FALSE(mk::fits_device_memory(kWeightBytes, kKvBytesPerPos, 1u << 20, kDeviceMemory));
+    EXPECT_TRUE(mk::fits_device_memory(kWeightBytes, 0, kKvBytesPerPos, 133068, kDeviceMemory));
+    EXPECT_FALSE(mk::fits_device_memory(kWeightBytes, 0, kKvBytesPerPos, 133069, kDeviceMemory));
+    EXPECT_FALSE(mk::fits_device_memory(kWeightBytes, 0, kKvBytesPerPos, 1u << 20, kDeviceMemory));
 }
 
 TEST(DeviceMemory, WeightsLargerThanTheDeviceFailWithoutACache) {
-    EXPECT_TRUE(mk::fits_device_memory(kDeviceMemory, kKvBytesPerPos, 0, kDeviceMemory));
-    EXPECT_FALSE(mk::fits_device_memory(kDeviceMemory + 1, kKvBytesPerPos, 0, kDeviceMemory));
+    EXPECT_TRUE(mk::fits_device_memory(kDeviceMemory, 0, kKvBytesPerPos, 0, kDeviceMemory));
+    EXPECT_FALSE(mk::fits_device_memory(kDeviceMemory + 1, 0, kKvBytesPerPos, 0, kDeviceMemory));
 }
 
 TEST(DeviceMemory, ACacheWhoseSizeWrapsIn64BitsFails) {
     // 2^62 positions of 4 bytes are 2^64 bytes, which a product would wrap to 0.
-    EXPECT_FALSE(mk::fits_device_memory(0, 4, std::uint64_t{1} << 62, kDeviceMemory));
+    EXPECT_FALSE(mk::fits_device_memory(0, 0, 4, std::uint64_t{1} << 62, kDeviceMemory));
+}
+
+// Qwen3.5-9B's, docs/QWEN35.md: its weights, 24 recurrent states of 2,195,456 bytes and 8 KV
+// caches of 4,096 bytes a position.
+constexpr std::uint64_t kWeights9B = 5669554176, kFixed9B = 24 * (98304 + 2097152),
+                        kPerPos9B = 8 * 4096;
+
+TEST(DeviceMemory, TheStateOfAFixedSizeComesOffWhatTheCacheMayTake) {
+    // (16,764,764,160 - 5,669,554,176 - 52,690,944) / 32,768 = 336,990.
+    EXPECT_TRUE(mk::fits_device_memory(kWeights9B, kFixed9B, kPerPos9B, 336990, kDeviceMemory));
+    EXPECT_FALSE(mk::fits_device_memory(kWeights9B, kFixed9B, kPerPos9B, 336991, kDeviceMemory));
+    // Without it the cache could take its 52,690,944 bytes too: 1,608 positions more.
+    EXPECT_TRUE(mk::fits_device_memory(kWeights9B, 0, kPerPos9B, 338598, kDeviceMemory));
+    EXPECT_FALSE(mk::fits_device_memory(kWeights9B, 0, kPerPos9B, 338599, kDeviceMemory));
+}
+
+TEST(DeviceMemory, AFixedStateThatDoesNotFitFailsWhateverTheCache) {
+    EXPECT_TRUE(mk::fits_device_memory(kWeights9B, kDeviceMemory - kWeights9B, 0, 0, kDeviceMemory));
+    EXPECT_FALSE(
+        mk::fits_device_memory(kWeights9B, kDeviceMemory - kWeights9B + 1, 0, 0, kDeviceMemory));
+    // A sum that would wrap in 64 bits is no smaller for it.
+    EXPECT_FALSE(mk::fits_device_memory(kWeights9B, ~std::uint64_t{0}, 0, 0, kDeviceMemory));
+}
+
+TEST(DeviceMemory, AModelWithNoCacheTakesAnyPositions) {
+    EXPECT_TRUE(mk::fits_device_memory(kWeights9B, kFixed9B, 0, std::uint64_t{1} << 32,
+                                       kDeviceMemory));
 }
 
 TEST(ContextLength, NCtxMayReachTheModelsContextLengthButNotPassIt) {

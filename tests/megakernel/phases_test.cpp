@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <tuple>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -376,6 +378,86 @@ TEST(Kinds, ASecondKindRunsItsOwnPhasesProvenByTheSameProofs) {
     EXPECT_EQ(mk::fusion::barriers(mk::StepOps<TwoKinds>{}), 2u + 20 * 6 + 8 * 3);
     // Attention sets the threads, which the copy and the feed-forward network take.
     EXPECT_EQ(mk::Grid<TwoKinds>::threads, 256u);
+}
+
+// A made-up model of two kinds of state: qwen3 layers keep a KV cache that grows with the
+// positions, and recurrent layers a state of 1 MiB whatever the positions, which their first
+// phase updates in place, each warp its rows. Layers 0 to 9 and 14 to 20 are qwen3's, 10 to 13
+// and 21 to 27 recurrent.
+struct RecurrentState {
+    static constexpr mk::fusion::Scope scope = mk::fusion::Scope::State;
+    static constexpr std::uint64_t     bytes = 1 << 20;
+};
+struct RecurPhase {
+    template <mk::MegakernelConfig C>
+    using effects =
+        mk::fusion::Effects<mk::fusion::Rd<mk::buf::Residual<C>, mk::fusion::Rows<C::Model::n_embd>>,
+                            mk::fusion::Up<RecurrentState, mk::fusion::Rows<C::Model::n_embd>>,
+                            mk::fusion::Wr<mk::buf::FfnInp<C>, mk::fusion::Rows<C::Model::n_embd>>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = 0;
+};
+struct Recurrent {
+    using Phases   = PhaseList<RecurPhase, FfnPhase, DownPhase>;
+    using Gate     = Bf16::Gate;
+    using Up       = Bf16::Up;
+    using Down     = Bf16::Down;
+    using Matrices = std::tuple<Gate, Up, Down>;
+};
+using StateRuns = mk::LayerRuns<mk::LayerRun<Bf16, 0, 10>, mk::LayerRun<Recurrent, 10, 4>,
+                                mk::LayerRun<Bf16, 14, 7>, mk::LayerRun<Recurrent, 21, 7>>;
+using TwoStates = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16, StateRuns>, Gpu>;
+using Kv        = mk::buf::KvCache<TwoStates>;
+
+TEST(State, EachLayerWhoseKindDeclaresAStateHasASlotOfIt) {
+    EXPECT_TRUE(mk::fusion::Valid<mk::fusion::Once<mk::StepOps<TwoStates>>>::ok);
+    EXPECT_EQ((mk::slots<TwoStates, Kv>), 17u);
+    EXPECT_EQ((mk::slots<TwoStates, RecurrentState>), 11u);
+    // Each layer's slot, as the kernels take it: its run's first plus its place in the run. Every
+    // slot once, in layer order, and none for a layer whose kind does not declare the state.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> kv, recurrent; // (layer, slot)
+    mk::for_each_layer(StateRuns{}, [&]<class R>(std::type_identity<R>, std::uint32_t l) {
+        if (std::is_same_v<typename R::kind, Bf16>) {
+            kv.emplace_back(l, l - R::first + mk::first_slot<TwoStates, Kv, R>);
+        } else {
+            recurrent.emplace_back(l, l - R::first + mk::first_slot<TwoStates, RecurrentState, R>);
+        }
+    });
+    ASSERT_EQ(kv.size(), 17u);
+    ASSERT_EQ(recurrent.size(), 11u);
+    for (std::uint32_t s = 0; s < 17; ++s) {
+        EXPECT_EQ(kv[s].second, s);
+    }
+    for (std::uint32_t s = 0; s < 11; ++s) {
+        EXPECT_EQ(recurrent[s].second, s);
+    }
+    EXPECT_EQ(kv[10].first, 14u);       // the second qwen3 run's first layer
+    EXPECT_EQ(recurrent[4].first, 21u); // the second recurrent run's
+    // In a model of one kind the slot is the layer.
+    EXPECT_EQ((mk::first_slot<Qwen06, mk::buf::KvCache<Qwen06>, mk::LayerRun<Bf16, 0, 28>>), 0u);
+    EXPECT_EQ((mk::slots<Qwen06, mk::buf::KvCache<Qwen06>>), 28u);
+}
+
+TEST(State, BytesPerPositionAndOfAFixedSizeCountTheirSlots) {
+    // K and V of 8 heads of 128 dimensions in BF16 for each of 17 layers; 11 states of 1 MiB.
+    EXPECT_EQ(mk::kStateBytesPerPos<TwoStates>, 17u * 4096);
+    EXPECT_EQ(mk::kStateBytesFixed<TwoStates>, 11u << 20);
+    EXPECT_EQ(mk::kStateBytesFixed<Qwen06>, 0u);
+    // A step reads the caches to the position and the recurrent states whole.
+    const mk::fusion::Traffic t =
+        mk::fusion::traffic(mk::StepOps<TwoStates>{}, mk::shape_of<TwoStates>, kGatePos);
+    EXPECT_EQ(t.state, kGatePos * 17 * 4096 + (11u << 20));
+}
+
+TEST(State, TheDeviceMemoryProofTakesTheFixedStateOffTheCache) {
+    // 16,764,764,160 - 16,000,000,000 - 11 MiB leaves 753,229,824 bytes: 10,817 positions of
+    // 69,632. Without the 11 MiB it would be 10,982.
+    constexpr std::uint64_t weights = 16000000000;
+    EXPECT_TRUE(mk::fits_device<TwoStates>(weights, 10817));
+    EXPECT_FALSE(mk::fits_device<TwoStates>(weights, 10818));
+    // Weights that leave less than the fixed state fail with no position.
+    EXPECT_TRUE(mk::fits_device<TwoStates>(Gpu::device_memory - (11u << 20), 0));
+    EXPECT_FALSE(mk::fits_device<TwoStates>(Gpu::device_memory - (11u << 20) + 1, 0));
 }
 
 TEST(Kinds, ASecondKindStreamsItsOwnMatrices) {

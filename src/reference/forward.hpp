@@ -39,7 +39,7 @@ struct Decoder {
     std::uint32_t n_past = 0; // positions decoded so far
 
     std::unique_ptr<Trace<Model>, CudaFree> trace;
-    // [layer][position][KV head][head_dim].
+    // [slot][position][KV head][head_dim]: a slot for each layer whose kind keeps a KV cache.
     std::unique_ptr<typename C::Kv::Bits, CudaFree> k_cache;
     std::unique_ptr<typename C::Kv::Bits, CudaFree> v_cache;
     std::unique_ptr<float, CudaFree> rope;   // [position]: head_dim/2 cosines, then sines

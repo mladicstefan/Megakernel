@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -190,12 +191,15 @@ static_assert(!mk::holds_layers( // a gap
 static_assert(!mk::holds_layers( // an empty run
     mk::LayerRuns<mk::LayerRun<Q8Kind, 0, 5>, mk::LayerRun<Bf16Kind, 5, 0>>{}, 5));
 
-TEST(LayerRuns, EachLayerIsVisitedOnceInOrderWithItsKind) {
-    std::vector<std::pair<std::uint32_t, int>> seen; // (layer, 0 for Bf16Kind, 1 Q8Kind, 2 Q8Down)
-    mk::for_each_layer(MixedRuns{}, [&]<class K>(std::type_identity<K>, std::uint32_t l) {
-        seen.emplace_back(l, std::is_same_v<K, Bf16Kind> ? 0 : std::is_same_v<K, Q8Kind> ? 1 : 2);
+TEST(LayerRuns, EachLayerIsVisitedOnceInOrderWithItsRun) {
+    // (layer, its run's first layer, 0 for Bf16Kind, 1 Q8Kind, 2 Q8Down)
+    std::vector<std::tuple<std::uint32_t, std::uint32_t, int>> seen;
+    mk::for_each_layer(MixedRuns{}, [&]<class R>(std::type_identity<R>, std::uint32_t l) {
+        using K = typename R::kind;
+        seen.emplace_back(l, R::first,
+                          std::is_same_v<K, Bf16Kind> ? 0 : std::is_same_v<K, Q8Kind> ? 1 : 2);
     });
-    EXPECT_EQ(seen, (std::vector<std::pair<std::uint32_t, int>>{
-                        {0, 0}, {1, 0}, {2, 1}, {3, 2}, {4, 0}}));
+    EXPECT_EQ(seen, (std::vector<std::tuple<std::uint32_t, std::uint32_t, int>>{
+                        {0, 0, 0}, {1, 0, 0}, {2, 2, 1}, {3, 3, 2}, {4, 4, 0}}));
 }
 } // namespace

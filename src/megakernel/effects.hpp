@@ -15,8 +15,9 @@
 // this header: C++20 only. No device code calls a proof yet, so none is MK_HOST_DEVICE.
 namespace mk::fusion {
 // Where a buffer lives. Grid: device memory every block sees, written and read within a step.
-// State: device memory that outlives the step (the KV cache). Block: shared memory, one copy
-// per block, so blocks never race on it.
+// State: device memory that outlives the step (a KV cache, a recurrent state), one slot for
+// each layer whose kind declares it. Block: shared memory, one copy per block, so blocks never
+// race on it.
 enum class Scope : unsigned char { Grid, State, Block };
 
 // The numbers of a grid that a buffer's size may depend on. Any grid, not only the build's,
@@ -27,7 +28,8 @@ struct GridShape {
 };
 
 // A buffer is a type with a scope. The type is its identity. A Block buffer states its bytes
-// for a grid, a State buffer its bytes per position: what a launch holds is their sum.
+// for a grid; a State buffer its bytes per position (a KV cache) or its bytes, whatever the
+// positions (a recurrent state), for one slot: what a launch holds is their sum.
 template <class B>
 concept Buffer = requires {
     { B::scope } -> std::convertible_to<Scope>;
@@ -35,6 +37,8 @@ concept Buffer = requires {
     { B::bytes(g) } -> std::convertible_to<std::uint64_t>;
 }) && (B::scope != Scope::State || requires {
     { B::bytes_per_position } -> std::convertible_to<std::uint64_t>;
+} || requires {
+    { B::bytes } -> std::convertible_to<std::uint64_t>;
 });
 
 // How an op's work splits a buffer among the grid: who owns which element. All: every block
@@ -563,10 +567,19 @@ constexpr std::uint64_t shared_bytes(Launch<Runs...>, const GridShape& g) {
     return block_bytes(BuffersOf<Once<Launch<Runs...>>>{}, g);
 }
 
+// A State buffer's slot holds bytes_per_position for each position, or bytes.
 template <Buffer B>
 constexpr std::uint64_t position_bytes_of() {
-    if constexpr (B::scope == Scope::State) {
+    if constexpr (B::scope == Scope::State && requires { B::bytes_per_position; }) {
         return B::bytes_per_position;
+    } else {
+        return 0;
+    }
+}
+template <Buffer B>
+constexpr std::uint64_t fixed_bytes_of() {
+    if constexpr (B::scope == Scope::State && !requires { B::bytes_per_position; }) {
+        return B::bytes;
     } else {
         return 0;
     }
@@ -575,15 +588,30 @@ template <class... Bs>
 constexpr std::uint64_t position_bytes(std::tuple<Bs...>) {
     return (std::uint64_t{0} + ... + position_bytes_of<Bs>());
 }
-// What the launch's State buffers hold per position. A run's State buffers are its own, one
-// per repetition: each layer has its own KV cache.
-// shortcut: per position only; a state of fixed size (a recurrent one) needs a second term,
-// add it with the first architecture that has one.
+template <class... Bs>
+constexpr std::uint64_t fixed_bytes(std::tuple<Bs...>) {
+    return (std::uint64_t{0} + ... + fixed_bytes_of<Bs>());
+}
+// What the launch's State buffers hold per position, and whatever the positions. A run's
+// State buffers are its own, a slot per repetition: each layer whose kind declares one has its
+// own, and the layers of a kind that does not have none.
 template <class... Runs>
 constexpr std::uint64_t state_bytes_per_position(Launch<Runs...>) {
     return (std::uint64_t{0} + ... +
             (Runs::count * position_bytes(BuffersOf<typename Runs::ops>{})));
 }
+template <class... Runs>
+constexpr std::uint64_t state_bytes_fixed(Launch<Runs...>) {
+    return (std::uint64_t{0} + ... + (Runs::count * fixed_bytes(BuffersOf<typename Runs::ops>{})));
+}
+
+// Whether schedule S touches buffer B; of a kind's layer, whether the kind declares B.
+template <class B, class... Bs>
+constexpr bool one_of(std::tuple<Bs...>) {
+    return (std::is_same_v<B, Bs> || ...);
+}
+template <Buffer B, class S>
+inline constexpr bool touches = one_of<B>(BuffersOf<S>{});
 
 // What ops read in a step at position pos (the positions already in the cache), on grid g.
 // weights and state are what any schedule of the ops must read from DRAM: the cut moves
@@ -591,7 +619,7 @@ constexpr std::uint64_t state_bytes_per_position(Launch<Runs...>) {
 // partition All, every block reads whole. An upper bound where All over-approximates a read.
 struct Traffic {
     std::uint64_t weights = 0; // the matrices, each streamed once
-    std::uint64_t state   = 0; // the State buffers read: pos positions of each
+    std::uint64_t state   = 0; // the State buffers read: pos positions of each, or its bytes
     std::uint64_t rereads = 0;
     constexpr std::uint64_t compulsory() const {
         return weights + state;
@@ -638,6 +666,7 @@ constexpr Traffic op_traffic(Effects<As...>, const GridShape& g, std::uint64_t p
     Traffic t{weight_bytes<O>(), 0, (std::uint64_t{0} + ... + reread_bytes<As>(g))};
     const Access        acc[]     = {As::value..., Access{}};
     const std::uint64_t per_pos[] = {position_bytes_of<typename As::buffer>()..., 0};
+    const std::uint64_t fixed[]   = {fixed_bytes_of<typename As::buffer>()..., 0};
     for (unsigned i = 0; i < sizeof...(As); ++i) {
         // A State buffer an op reads twice (a read and an update in place) is read once.
         bool again = false;
@@ -645,7 +674,7 @@ constexpr Traffic op_traffic(Effects<As...>, const GridShape& g, std::uint64_t p
             again = again || (acc[j].id == acc[i].id && reads(acc[j].mode));
         }
         if (acc[i].scope == Scope::State && reads(acc[i].mode) && !again) {
-            t.state += pos * per_pos[i];
+            t.state += pos * per_pos[i] + fixed[i];
         }
     }
     return t;

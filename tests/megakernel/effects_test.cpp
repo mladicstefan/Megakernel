@@ -135,15 +135,23 @@ static_assert(std::is_same_v<BuffersOf<Seq<ReadAll, Barrier, WriteRows>>, std::t
 static_assert(std::is_same_v<BuffersOf<Seq<WriteRows, Barrier, Snapshot>>, std::tuple<G1, St, G2>>);
 static_assert(DistinctIds<Seq<WriteRows, ReadAll, Snapshot>>::ok);
 
-// A Block buffer must state its bytes for a grid, a State buffer its bytes per position.
+// A Block buffer must state its bytes for a grid, a State buffer its bytes per position or its
+// bytes whatever the positions (Rec, a recurrent state).
 struct Unsized {
     static constexpr Scope scope = Scope::Block;
 };
 struct Unbounded {
     static constexpr Scope scope = Scope::State;
 };
-static_assert(Buffer<G1> && Buffer<Sh> && Buffer<St>);
+struct Rec {
+    static constexpr Scope         scope = Scope::State;
+    static constexpr std::uint64_t bytes = 1000;
+};
+static_assert(Buffer<G1> && Buffer<Sh> && Buffer<St> && Buffer<Rec>);
 static_assert(!Buffer<Unsized> && !Buffer<Unbounded>);
+static_assert(position_bytes_of<St>() == 6 && fixed_bytes_of<St>() == 0);
+static_assert(position_bytes_of<Rec>() == 0 && fixed_bytes_of<Rec>() == 1000);
+static_assert(fixed_bytes_of<Sh>() == 0 && position_bytes_of<G1>() == 0);
 
 // What a launch holds, derived: a prologue once and a layer three times, both of which fill the
 // shared buffer Sh, and the layer updates the State buffer St.
@@ -183,6 +191,23 @@ static_assert(std::is_same_v<Once<Again>, std::tuple<Fill, Barrier, Update, Barr
                                                      Barrier, ReadRows, Barrier>>);
 static_assert(barriers(Again{}) == 1 + 3 * 2 + 2 + 4 * 2);
 static_assert(state_bytes_per_position(Again{}) == 7 * 6);
+static_assert(state_bytes_fixed(Again{}) == 0);
+// A second kind of layer that keeps a recurrent state of its own: Rec once per repetition of its
+// run, St only in Layer's runs. Whether a schedule touches a buffer is whether its kind
+// declares it.
+struct Recur {
+    using effects = Effects<Rd<G1, Rows<8>>, Up<Rec, Rows<8>>, Wr<G2, Rows<8>>>;
+};
+using Recurrent = Seq<Recur, Barrier>;
+using TwoStates = Launch<Run<1, Prologue>, Run<3, Layer>, Run<5, Recurrent>, Run<4, Layer>>;
+static_assert(state_bytes_per_position(TwoStates{}) == 7 * 6);
+static_assert(state_bytes_fixed(TwoStates{}) == 5 * 1000);
+static_assert(touches<St, Layer> && !touches<St, Recurrent>);
+static_assert(touches<Rec, Recurrent> && !touches<Rec, Layer>);
+// A step reads a recurrent state whole, at any position, and a KV cache to the position.
+using Reads = Launch<Run<5, Recurrent>, Run<2, Seq<Advance, Barrier>>>;
+static_assert(traffic(Reads{}, {132, 8}, 10).state == 5 * 1000 + 2 * 10 * 6);
+static_assert(traffic(Reads{}, {132, 8}, 0).state == 5 * 1000);
 
 // The threads of a block: the one count every op that states one states. Ops that state none,
 // or any_threads, run on any.
