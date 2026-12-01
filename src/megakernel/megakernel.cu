@@ -2,6 +2,7 @@
 
 #include "base/cuda_try.hpp"
 #include "base/numeric.hpp"
+#include "megakernel/effects.hpp"
 #include "megakernel/schedule.hpp"
 
 #include <algorithm>
@@ -9,6 +10,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
+#include <utility>
 
 namespace mk {
 namespace {
@@ -389,8 +392,45 @@ struct Step {
     float* scratch; // shared memory: one value per warp
 };
 
+// The buffers the phases pass to each other, as the types their effects name.
+// shortcut: each phase's shared memory is its own and is not declared; declare it, with its
+// bytes, when the shared memory count is derived from the effects.
+namespace buf {
+struct Residual { // the stream entering the layer: the embedding or the layer before wrote it
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct Qcur {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct Kcur {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct Vcur {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct KvCache { // the layer's K and V of every earlier position: it outlives the step
+    static constexpr fusion::Scope scope = fusion::Scope::State;
+};
+struct Partials { // each block's part of the attention softmax
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct KqvOut {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct FfnInp {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct FfnSwiglu {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct LayerOut { // l_out: the stream entering the next layer
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+} // namespace buf
+
 // A phase is a type: what every block does between two barriers. reads and writes are
-// sets of Buffer, and run does the work for the calling thread.
+// sets of Buffer, effects says the same with how the grid splits each buffer, and run does
+// the work for the calling thread.
 template <class P, class C>
 concept Phase = requires(const Step<C>& s) {
     { P::reads } -> std::convertible_to<unsigned>;
@@ -402,6 +442,12 @@ concept Phase = requires(const Step<C>& s) {
 struct QkvPhase {
     static constexpr unsigned reads  = kResidual;
     static constexpr unsigned writes = kQkv;
+    // Every block norms the whole stream; the grid's warps split each matrix's rows.
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::Residual>,
+                                    fusion::Wr<buf::Qcur, fusion::Rows<kQ<C>>>,
+                                    fusion::Wr<buf::Kcur, fusion::Rows<kKvPerPos<C>>>,
+                                    fusion::Wr<buf::Vcur, fusion::Rows<kKvPerPos<C>>>>;
     template <MegakernelConfig C>
     __device__ static void run(const Step<C>& s) {
         using M       = typename C::Model;
@@ -420,6 +466,13 @@ struct QkvPhase {
 struct AttentionPartPhase {
     static constexpr unsigned reads  = kQkv;
     static constexpr unsigned writes = kPartials;
+    // Every member of a KV head reads its heads of Q, K and V and its cached positions; the
+    // first member, block kv_head, appends this position to the cache.
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::Qcur>, fusion::Rd<buf::Kcur>,
+                                    fusion::Rd<buf::Vcur>, fusion::Rd<buf::KvCache>,
+                                    fusion::Up<buf::KvCache, fusion::Units<C::Model::n_head_kv>>,
+                                    fusion::Wr<buf::Partials, fusion::PerBlock>>;
     template <MegakernelConfig C>
     __device__ static void run(const Step<C>& s) {
         constexpr unsigned kKvHeads = C::Model::n_head_kv;
@@ -436,6 +489,10 @@ struct AttentionPartPhase {
 struct AttentionMergePhase {
     static constexpr unsigned reads  = kPartials;
     static constexpr unsigned writes = kKqv;
+    // Block kv_head reads its members' partials and writes its query heads.
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::Partials>,
+                                    fusion::Wr<buf::KqvOut, fusion::Units<C::Model::n_head_kv>>>;
     template <MegakernelConfig C>
     __device__ static void run(const Step<C>& s) {
         if (blockIdx.x < C::Model::n_head_kv) {
@@ -448,6 +505,11 @@ struct AttentionMergePhase {
 struct OutputPhase {
     static constexpr unsigned reads  = kKqv | kResidual;
     static constexpr unsigned writes = kFfnInp;
+    // A warp adds the stream's rows it writes.
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::KqvOut>,
+                                    fusion::Rd<buf::Residual, fusion::Rows<C::Model::n_embd>>,
+                                    fusion::Wr<buf::FfnInp, fusion::Rows<C::Model::n_embd>>>;
     template <MegakernelConfig C>
     __device__ static void run(const Step<C>& s) {
         auto* const        a = s.out;
@@ -462,6 +524,9 @@ struct OutputPhase {
 struct FfnPhase {
     static constexpr unsigned reads  = kFfnInp;
     static constexpr unsigned writes = kSwiglu;
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::FfnInp>,
+                                    fusion::Wr<buf::FfnSwiglu, fusion::Rows<C::Model::n_ff>>>;
     template <MegakernelConfig C>
     __device__ static void run(const Step<C>& s) {
         constexpr unsigned kEmbd = C::Model::n_embd;
@@ -483,6 +548,11 @@ struct FfnPhase {
 struct DownPhase {
     static constexpr unsigned reads  = kSwiglu | kFfnInp;
     static constexpr unsigned writes = kLayerOut;
+    // A warp adds the rows of ffn_inp it writes to l_out.
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::FfnSwiglu>,
+                                    fusion::Rd<buf::FfnInp, fusion::Rows<C::Model::n_embd>>,
+                                    fusion::Wr<buf::LayerOut, fusion::Rows<C::Model::n_embd>>>;
     template <MegakernelConfig C>
     __device__ static void run(const Step<C>& s) {
         using M             = typename C::Model;
@@ -506,6 +576,29 @@ static_assert(one_writer_per_buffer(LayerPhases{}),
               "LayerPhases: two phases write one buffer, or a phase writes the residual stream");
 static_assert(writes_layer_output(LayerPhases{}),
               "LayerPhases: no phase writes l_out, the stream the next layer reads");
+
+// LayerPhases as effects.hpp's proofs take it: each phase one op, with its effects for
+// configuration C, and a barrier after it.
+template <class P, MegakernelConfig C>
+struct PhaseOp {
+    using effects = typename P::template effects<C>;
+};
+template <MegakernelConfig C, class... Ps>
+auto layer_ops(PhaseList<Ps...>)
+    -> decltype(std::tuple_cat(std::declval<std::tuple<PhaseOp<Ps, C>, fusion::Barrier>>()...));
+template <MegakernelConfig C>
+using LayerOps = decltype(layer_ops<C>(LayerPhases{}));
+
+// The same layer, proven from the effects for the build's model and grid: no phase has a
+// hazard between blocks, and the generator finds this cut and no shorter one exists.
+static_assert(fusion::Valid<LayerOps<BuildConfig>, buf::Residual>::ok);
+static_assert(fusion::greedy_cut<LayerOps<BuildConfig>>() ==
+                  fusion::Flat<LayerOps<BuildConfig>>::values.written,
+              "the generator cuts LayerPhases' ops, in their order, into other phases than "
+              "LayerPhases");
+static_assert(fusion::min_phases<LayerOps<BuildConfig>>() == LayerPhases::count,
+              "LayerPhases has more phases than its ops need");
+static_assert(fusion::DistinctIds<LayerOps<BuildConfig>>::ok);
 
 template <MegakernelConfig C>
 constexpr unsigned kBarriers = barriers(LayerPhases{}, C::Model::n_layer);

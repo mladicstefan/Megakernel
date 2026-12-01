@@ -37,7 +37,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
 - `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step, qwen3 only),
   `schedule.hpp` (the row split, the phase list and every proof the kernel asserts, as
-  constexpr functions that need no model and no GPU).
+  constexpr functions that need no model and no GPU), `effects.hpp` (ops' effects as types:
+  buffers with a scope, partitions, accesses; the hazard checker, the phase generator and its
+  DP minimum, which `megakernel.cu` asserts against its phase list).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
   checked against), `compare.hpp`.
 - `src/decode/`: `greedy.hpp` (token IDs in, token IDs out), `positions.hpp` (the position
@@ -52,9 +54,10 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `tests/`: `gguf/reader_test.cpp` and `gguf/emitter_test.cpp` (one gtest binary,
   `reader_test`); `weights/checksum_test.cpp`, `base/numeric_test.cpp`,
   `reference/compare_test.cpp`, `decode/positions_test.cpp`,
-  `megakernel/schedule_test.cpp`, `config/model_spec_test.cpp` and
-  `config/gpu_catalogue_test.cpp` (one binary,
-  `host_test`);
+  `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`, `config/model_spec_test.cpp`
+  and `config/gpu_catalogue_test.cpp` (one binary,
+  `host_test`); `megakernel/neg/*.cpp` (schedules that must fail to compile, each with the
+  message ctest's `effects.*` tests match);
   `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);
   `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
   a model with a forward pass and a GPU); `smoke_test.cpp`.

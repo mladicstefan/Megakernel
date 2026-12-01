@@ -253,11 +253,11 @@ target_link_libraries(smoke_test PRIVATE GTest::gtest_main project_warnings)
 gtest_discover_tests(smoke_test)
 
 # The engine's host-only code: the checksum, BF16, the comparison metrics, the position
-# count, the megakernel's schedule proofs and the model concept. No GPU and no model.
+# count, the megakernel's schedule and effect proofs and the model concept. No GPU and no model.
 add_executable(host_test tests/weights/checksum_test.cpp tests/base/numeric_test.cpp
   tests/reference/compare_test.cpp tests/decode/positions_test.cpp
-  tests/megakernel/schedule_test.cpp tests/config/model_spec_test.cpp
-  tests/config/gpu_catalogue_test.cpp)
+  tests/megakernel/schedule_test.cpp tests/megakernel/effects_test.cpp
+  tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp)
 target_include_directories(host_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(host_test PRIVATE GTest::gtest_main project_warnings)
 # config.hpp names a BuildGpu: model_spec_test derives configurations from test models.
@@ -265,6 +265,22 @@ target_include_directories(host_test PRIVATE ${GEN_DIR})
 target_compile_definitions(host_test PRIVATE MK_GPU=${MK_GPU_TYPE})
 target_compile_definitions(host_test PRIVATE MK_N_CTX=${MK_N_CTX})
 gtest_discover_tests(host_test)
+
+# effects.hpp's proofs refuse a bad schedule at compile time, with a message that names the
+# violated fact: each of these files must fail to compile with it.
+set(neg ${CMAKE_SOURCE_DIR}/tests/megakernel/neg)
+add_test(NAME effects.refuses_a_flow_hazard_in_a_phase COMMAND ${CMAKE_CXX_COMPILER} -std=c++20
+  -fsyntax-only -I${CMAKE_SOURCE_DIR}/src ${neg}/flow.cpp)
+set_tests_properties(effects.refuses_a_flow_hazard_in_a_phase PROPERTIES PASS_REGULAR_EXPRESSION
+  "invalid fusion \\(flow\\): in one phase, op OpB reads buffer Buf")
+add_test(NAME effects.refuses_a_write_from_every_block COMMAND ${CMAKE_CXX_COMPILER} -std=c++20
+  -fsyntax-only -I${CMAKE_SOURCE_DIR}/src ${neg}/write_all.cpp)
+set_tests_properties(effects.refuses_a_write_from_every_block PROPERTIES PASS_REGULAR_EXPRESSION
+  "invalid op: every block writes all of device buffer Buf")
+add_test(NAME effects.refuses_a_read_before_any_write COMMAND ${CMAKE_CXX_COMPILER} -std=c++20
+  -fsyntax-only -I${CMAKE_SOURCE_DIR}/src ${neg}/read_before_write.cpp)
+set_tests_properties(effects.refuses_a_read_before_any_write PROPERTIES PASS_REGULAR_EXPRESSION
+  "ill-ordered schedule: op OpB reads buffer Buf")
 
 # The device side, on the model the engine is built for. Needs a GPU.
 if(MODEL_GGUF)
