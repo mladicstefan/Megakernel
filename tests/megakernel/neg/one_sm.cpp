@@ -8,6 +8,7 @@
 struct Layer {
     mk::Tensor q;
 };
+struct Kind {}; // the grid reads no matrix
 struct Qwen06 {
     static constexpr std::uint32_t n_layer = 28, n_embd = 1024, n_ff = 3072, n_head = 16,
                                    n_head_kv = 8, head_dim = 128, n_vocab = 151936,
@@ -15,6 +16,7 @@ struct Qwen06 {
     static constexpr float      norm_eps = 1e-6f, rope_base = 1e6f;
     static constexpr mk::Tensor token_embd{}, output_norm{}, output{};
     static constexpr Layer      layers[n_layer]{};
+    using Runs = mk::LayerRuns<mk::LayerRun<Kind, 0, n_layer>>;
 };
 struct OneSm : mk::Rtx4070TiSuper {
     static constexpr unsigned sms = 1;

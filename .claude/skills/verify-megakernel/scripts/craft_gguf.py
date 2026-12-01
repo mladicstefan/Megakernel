@@ -8,13 +8,17 @@ exactly these bytes. The expected bytes are spelled as char arrays, not as escap
 so the check does not reuse the emitter's escaping.
 
 qwen3 takes <embd> <ff> <heads> <kv_heads> <head_dim> <layers> <vocab> [align=<n>] [pad8]
-[ctx=<n>] [arch-last] [arch=<name>] [sparse] and writes a qwen3 model of that shape with
-random weights, for building the engine for it. align=<n> sets general.alignment, pad8 puts
-an 8-byte tensor before the others, ctx=<n> sets qwen3.context_length (default 40960),
-arch-last writes general.architecture after every other key, arch=<name> names the
-architecture <name> instead of qwen3, there and in the other keys' prefix, and sparse writes
-no tensor data: the file is extended to its size, reads as zeros, and is only for building.
-It also writes <out>.tokens.txt: 14 token IDs inside the vocabulary.
+[ctx=<n>] [arch-last] [arch=<name>] [sparse] [<matrix>@<layer>=<dtype>]... and writes a qwen3
+model of that shape with random weights, for building the engine for it. align=<n> sets
+general.alignment, pad8 puts an 8-byte tensor before the others, ctx=<n> sets
+qwen3.context_length (default 40960), arch-last writes general.architecture after every other
+key, arch=<name> names the architecture <name> instead of qwen3, there and in the other keys'
+prefix, and sparse writes no tensor data: the file is extended to its size, reads as zeros,
+and is only for building. <matrix>@<layer>=<dtype> stores a layer's matrix in BF16 (the
+default) or Q8_0: <matrix> is attn_q, attn_k, attn_v, attn_output, ffn_gate, ffn_up, ffn_down
+or * for all seven, <layer> a layer's index or * for every layer, and a later option wins
+(ffn_down@*=Q8_0 attn_q@0=Q8_0). It also writes <out>.tokens.txt: 14 token IDs inside the
+vocabulary.
 """
 
 import math
@@ -26,6 +30,8 @@ from gguf import GGMLQuantizationType, GGUFWriter
 from gguf.quants import quantize
 
 EVIL = ['q"uote', "back\\slash", "new\nline", "end*/comment", "tri??=graph", "nul\0byte", "\\x41B"]
+MATRICES = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
+DTYPES = {"BF16": GGMLQuantizationType.BF16, "Q8_0": GGMLQuantizationType.Q8_0}
 
 
 def char_array(name: str, s: str) -> str:
@@ -41,6 +47,7 @@ def qwen3(w: GGUFWriter, arch: str, args: list[str]) -> str:
     rng = np.random.default_rng(0)
     ctx = 40960
     sparse = "sparse" in options
+    formats = []  # (matrix, layer, dtype), in order: a later one wins
     for o in options:
         if o.startswith("align="):
             w.add_custom_alignment(int(o.removeprefix("align=")))
@@ -48,8 +55,24 @@ def qwen3(w: GGUFWriter, arch: str, args: list[str]) -> str:
             ctx = int(o.removeprefix("ctx="))
         elif o.startswith("arch="):
             pass  # read by main, which names the writer's architecture
+        elif "@" in o:
+            target, _, dtype = o.partition("=")
+            name, _, layer = target.partition("@")
+            if (name not in MATRICES + ("*",) or dtype not in DTYPES
+                    or not (layer == "*" or layer.isdigit() and int(layer) < layers)):
+                sys.exit(f"bad option {o}: <matrix>@<layer>=<dtype>, matrix one of "
+                         f"{', '.join(MATRICES)} or *, layer below {layers} or *, "
+                         "dtype BF16 or Q8_0")
+            formats.append((name, layer, DTYPES[dtype]))
         elif o not in ("pad8", "arch-last", "sparse"):
             sys.exit(f"unknown qwen3 option {o}")
+
+    def dtype_of(name: str, layer: int) -> GGMLQuantizationType:
+        dtype = GGMLQuantizationType.BF16
+        for m, l, d in formats:
+            if m in ("*", name) and l in ("*", str(layer)):
+                dtype = d
+        return dtype
     w.add_uint32(f"{arch}.block_count", layers)
     w.add_uint32(f"{arch}.context_length", ctx)
     w.add_uint32(f"{arch}.embedding_length", embd)
@@ -64,15 +87,19 @@ def qwen3(w: GGUFWriter, arch: str, args: list[str]) -> str:
         kv = w.kv_data[0]
         kv["general.architecture"] = kv.pop("general.architecture")
 
-    def matrix(name: str, cols: int, rows: int, scale: float) -> None:
+    def matrix(name: str, cols: int, rows: int, scale: float,
+               dtype: GGMLQuantizationType = GGMLQuantizationType.BF16) -> None:
         if sparse:
-            w.add_tensor_info(name, (rows, cols), np.dtype(np.uint16), rows * cols * 2,
-                              raw_dtype=GGMLQuantizationType.BF16)
+            if dtype == GGMLQuantizationType.BF16:
+                w.add_tensor_info(name, (rows, cols), np.dtype(np.uint16), rows * cols * 2,
+                                  raw_dtype=dtype)
+            else:  # Q8_0: 34 bytes for each 32 weights, given as a shape of bytes
+                row = cols // 32 * 34
+                w.add_tensor_info(name, (rows, row), np.dtype(np.uint8), rows * row,
+                                  raw_dtype=dtype)
             return
         a = rng.standard_normal((rows, cols), dtype=np.float32) * scale
-        w.add_tensor(
-            name, quantize(a, GGMLQuantizationType.BF16), raw_dtype=GGMLQuantizationType.BF16
-        )
+        w.add_tensor(name, quantize(a, dtype), raw_dtype=dtype)
 
     def norm(name: str, n: int) -> None:
         if sparse:
@@ -86,17 +113,21 @@ def qwen3(w: GGUFWriter, arch: str, args: list[str]) -> str:
     matrix("token_embd.weight", embd, vocab, 1.0)
     for layer in range(layers):
         p = f"blk.{layer}."
+
+        def layer_matrix(name: str, cols: int, rows: int, scale: float) -> None:
+            matrix(p + name + ".weight", cols, rows, scale, dtype_of(name, layer))
+
         norm(p + "attn_norm.weight", embd)
-        matrix(p + "attn_q.weight", embd, q, embd**-0.5)
-        matrix(p + "attn_k.weight", embd, kv, embd**-0.5)
-        matrix(p + "attn_v.weight", embd, kv, embd**-0.5)
+        layer_matrix("attn_q", embd, q, embd**-0.5)
+        layer_matrix("attn_k", embd, kv, embd**-0.5)
+        layer_matrix("attn_v", embd, kv, embd**-0.5)
         norm(p + "attn_q_norm.weight", head_dim)
         norm(p + "attn_k_norm.weight", head_dim)
-        matrix(p + "attn_output.weight", q, embd, q**-0.5)
+        layer_matrix("attn_output", q, embd, q**-0.5)
         norm(p + "ffn_norm.weight", embd)
-        matrix(p + "ffn_gate.weight", embd, ff, embd**-0.5)
-        matrix(p + "ffn_up.weight", embd, ff, embd**-0.5)
-        matrix(p + "ffn_down.weight", ff, embd, ff**-0.5)
+        layer_matrix("ffn_gate", embd, ff, embd**-0.5)
+        layer_matrix("ffn_up", embd, ff, embd**-0.5)
+        layer_matrix("ffn_down", ff, embd, ff**-0.5)
     norm("output_norm.weight", embd)
     matrix("output.weight", embd, vocab, embd**-0.5)
     return str(rng.integers(0, vocab, 14).tolist()) + "\n"

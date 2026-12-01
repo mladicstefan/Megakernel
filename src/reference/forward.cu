@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace mk {
@@ -254,7 +255,8 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
     embed_kernel<M><<<blocks<C>(M::n_embd), kThreads>>>(
         typename M::Embd{M::token_embd.offset}.row(w.base, token.id), t->embd);
     const float* x = in->embd; // the residual stream
-    for (std::size_t l = 0; l < M::n_layer; ++l) {
+    // Each layer reads its matrices through its own kind, B.
+    for_each_layer(typename M::Runs{}, [&]<class B>(std::type_identity<B>, std::size_t l) {
         const auto&                L       = M::layers[l];
         LayerTrace<M>* const       a       = &t->layers[l];
         const LayerTrace<M>* const i       = &in->layers[l];
@@ -262,9 +264,9 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
         typename Kv::Bits* const   v_cache = d.v_cache.get() + l * kKvPerLayer;
 
         rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
-        matvec<C, typename M::Q>(w, L.q, i->attn_norm, a->Qcur);
-        matvec<C, typename M::K>(w, L.k, i->attn_norm, a->Kcur);
-        matvec<C, typename M::V>(w, L.v, i->attn_norm, a->Vcur);
+        matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur);
+        matvec<C, typename B::K>(w, L.k, i->attn_norm, a->Kcur);
+        matvec<C, typename B::V>(w, L.v, i->attn_norm, a->Vcur);
         rms_norm<C>(w, L.q_norm, i->Qcur, a->Qcur_normed, M::n_head);
         rms_norm<C>(w, L.k_norm, i->Kcur, a->Kcur_normed, M::n_head_kv);
         rope_kernel<M><<<blocks<C>(M::n_head * kHalf<M>), kThreads>>>(i->Qcur_normed, rope,
@@ -276,19 +278,19 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
             v_cache + d.n_past * kKvPerPos<M>);
         attention_kernel<C><<<M::n_head, kThreads>>>(i->Qcur_rope, k_cache, v_cache, n_kv,
                                                      d.scores.get(), a->kqv_out);
-        matvec<C, typename M::O>(w, L.o, i->kqv_out, a->attn_out);
+        matvec<C, typename B::O>(w, L.o, i->kqv_out, a->attn_out);
         add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->attn_out, x, a->ffn_inp, M::n_embd);
 
         rms_norm<C>(w, L.ffn_norm, i->ffn_inp, a->ffn_norm, 1);
-        matvec<C, typename M::Gate>(w, L.gate, i->ffn_norm, a->ffn_gate);
-        matvec<C, typename M::Up>(w, L.up, i->ffn_norm, a->ffn_up);
+        matvec<C, typename B::Gate>(w, L.gate, i->ffn_norm, a->ffn_gate);
+        matvec<C, typename B::Up>(w, L.up, i->ffn_norm, a->ffn_up);
         swiglu_kernel<<<blocks<C>(M::n_ff), kThreads>>>(i->ffn_gate, i->ffn_up, a->ffn_swiglu,
                                                         M::n_ff);
-        matvec<C, typename M::Down>(w, L.down, i->ffn_swiglu, a->ffn_out);
+        matvec<C, typename B::Down>(w, L.down, i->ffn_swiglu, a->ffn_out);
         add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->ffn_out, i->ffn_inp, a->l_out,
                                                        M::n_embd);
         x = i->l_out;
-    }
+    });
     rms_norm<C>(w, M::output_norm, x, t->result_norm, 1);
     matvec<C, typename M::Output>(w, M::output, in->result_norm, t->result_output);
 

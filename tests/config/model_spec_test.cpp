@@ -3,7 +3,11 @@
 #include "config/model_spec.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -69,9 +73,9 @@ struct DecoderParts {
 struct ReferenceThreads {
     static constexpr unsigned reference_threads = 256;
 };
+// A block's threads are not the configuration's: the megakernel's phases state them.
 struct GridParts {
     using Gpu = mk::Rtx4070TiSuper;
-    static constexpr unsigned threads = 256;
 };
 struct SpinLimit {
     static constexpr unsigned barrier_spin_limit = 1u << 20;
@@ -100,10 +104,6 @@ static_assert(mk::ChecksumKernel<mk::Checksum256x4>);
 static_assert(!mk::ChecksumKernel<NoThreads>);
 static_assert(!mk::ChecksumKernel<NoBlocksPerSm>);
 
-TEST(EngineConfig, ThreadsAreOnePerDimensionOfAGroupOfQueryHeads) {
-    EXPECT_EQ(Long::threads, 8u / 2u * 64u);
-}
-
 TEST(EngineConfig, TheCacheHoldsAtMostTheModelsContext) {
     // MK_N_CTX is CMake's cap on the positions, 4,096 unless the build says otherwise.
     constexpr std::uint32_t cap = MK_N_CTX;
@@ -115,5 +115,87 @@ TEST(EngineConfig, TheCacheHoldsAtMostTheModelsContext) {
 TEST(EngineConfig, TheReferencePassTakesItsBlockSizeFromTheConfiguration) {
     EXPECT_EQ(Long::reference_threads, 256u);
     EXPECT_EQ(mk::LlamaCpuConfig<Model<2048>>::reference_threads, Long::reference_threads);
+}
+
+// Made-up layer tables of two matrices: a layer's kind is the dtype of each.
+struct TwoMatrices {
+    mk::DType q, down;
+};
+struct Dtypes {
+    mk::DType q, down;
+    constexpr bool operator==(const Dtypes&) const = default;
+};
+constexpr Dtypes dtypes(const TwoMatrices& l) {
+    return {l.q, l.down};
+}
+constexpr TwoMatrices kBf16{mk::DType::BF16, mk::DType::BF16};
+constexpr TwoMatrices kQ8{mk::DType::Q8_0, mk::DType::Q8_0};
+constexpr TwoMatrices kQ8Down{mk::DType::BF16, mk::DType::Q8_0}; // down alone in Q8_0
+
+using Spans = std::vector<std::pair<std::uint32_t, std::uint32_t>>; // (first, count) of each run
+template <std::size_t N>
+Spans spans(const mk::RunTable<N>& t) {
+    Spans s;
+    for (std::uint32_t r = 0; r < t.count; ++r) {
+        s.emplace_back(t.runs[r].first, t.runs[r].count);
+    }
+    return s;
+}
+
+TEST(LayerRuns, OneKindIsOneRun) {
+    constexpr TwoMatrices layers[] = {kBf16, kBf16, kBf16, kBf16};
+    EXPECT_EQ(spans(mk::run_lengths(layers, dtypes)), (Spans{{0, 4}}));
+}
+
+TEST(LayerRuns, AlternatingKindsAreARunEach) {
+    constexpr TwoMatrices layers[] = {kBf16, kQ8, kBf16, kQ8};
+    EXPECT_EQ(spans(mk::run_lengths(layers, dtypes)), (Spans{{0, 1}, {1, 1}, {2, 1}, {3, 1}}));
+}
+
+TEST(LayerRuns, ARunAtTheEndHoldsTheLastLayer) {
+    constexpr TwoMatrices layers[] = {kBf16, kBf16, kQ8Down, kQ8Down, kQ8Down};
+    EXPECT_EQ(spans(mk::run_lengths(layers, dtypes)), (Spans{{0, 2}, {2, 3}}));
+}
+
+TEST(LayerRuns, ASingleLayerIsOneRun) {
+    constexpr TwoMatrices layers[] = {kQ8};
+    EXPECT_EQ(spans(mk::run_lengths(layers, dtypes)), (Spans{{0, 1}}));
+}
+
+TEST(LayerRuns, OneMatrixOfAnotherDtypeIsAnotherKind) {
+    constexpr TwoMatrices layers[] = {kBf16, kQ8Down, kQ8Down, kBf16};
+    EXPECT_EQ(spans(mk::run_lengths(layers, dtypes)), (Spans{{0, 1}, {1, 2}, {3, 1}}));
+}
+
+// The runs as types: each run's kind is its first layer's, and two runs of one kind share it.
+template <Dtypes D>
+struct Kind {};
+constexpr TwoMatrices kMixed[]  = {kBf16, kBf16, kQ8, kQ8Down, kBf16};
+constexpr auto        kMixedRuns = mk::run_lengths(kMixed, dtypes);
+template <std::size_t L>
+using KindAt    = Kind<dtypes(kMixed[L])>;
+using Bf16Kind  = Kind<Dtypes{mk::DType::BF16, mk::DType::BF16}>;
+using Q8Kind    = Kind<Dtypes{mk::DType::Q8_0, mk::DType::Q8_0}>;
+using Q8Down    = Kind<Dtypes{mk::DType::BF16, mk::DType::Q8_0}>;
+using MixedRuns = mk::LayerRuns<mk::LayerRun<Bf16Kind, 0, 2>, mk::LayerRun<Q8Kind, 2, 1>,
+                                mk::LayerRun<Q8Down, 3, 1>, mk::LayerRun<Bf16Kind, 4, 1>>;
+static_assert(std::is_same_v<mk::RunsOf<kMixedRuns, KindAt>, MixedRuns>);
+
+// The runs hold every layer once, in order, or a model's decoders would skip or repeat one.
+static_assert(mk::holds_layers(MixedRuns{}, 5));
+static_assert(!mk::holds_layers(MixedRuns{}, 6));
+static_assert(!mk::holds_layers(mk::LayerRuns<mk::LayerRun<Q8Kind, 1, 4>>{}, 5)); // from 1
+static_assert(!mk::holds_layers( // a gap
+    mk::LayerRuns<mk::LayerRun<Q8Kind, 0, 2>, mk::LayerRun<Bf16Kind, 3, 2>>{}, 5));
+static_assert(!mk::holds_layers( // an empty run
+    mk::LayerRuns<mk::LayerRun<Q8Kind, 0, 5>, mk::LayerRun<Bf16Kind, 5, 0>>{}, 5));
+
+TEST(LayerRuns, EachLayerIsVisitedOnceInOrderWithItsKind) {
+    std::vector<std::pair<std::uint32_t, int>> seen; // (layer, 0 for Bf16Kind, 1 Q8Kind, 2 Q8Down)
+    mk::for_each_layer(MixedRuns{}, [&]<class K>(std::type_identity<K>, std::uint32_t l) {
+        seen.emplace_back(l, std::is_same_v<K, Bf16Kind> ? 0 : std::is_same_v<K, Q8Kind> ? 1 : 2);
+    });
+    EXPECT_EQ(seen, (std::vector<std::pair<std::uint32_t, int>>{
+                        {0, 0}, {1, 0}, {2, 1}, {3, 2}, {4, 0}}));
 }
 } // namespace

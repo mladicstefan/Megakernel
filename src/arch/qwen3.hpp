@@ -15,6 +15,15 @@ namespace mk {
 static_assert(model::meta::general::architecture == "qwen3",
               "arch/qwen3.hpp describes a qwen3 model, and model.hpp is another architecture");
 
+// What makes a qwen3 layer's kind: the dtype of each of its matrices.
+struct Qwen3Dtypes {
+    DType q, k, v, o, gate, up, down;
+    constexpr bool operator==(const Qwen3Dtypes&) const = default;
+};
+constexpr Qwen3Dtypes dtypes_of(const model::Layer& l) {
+    return {l.q.dtype, l.k.dtype, l.v.dtype, l.o.dtype, l.gate.dtype, l.up.dtype, l.down.dtype};
+}
+
 struct Qwen3 {
     static constexpr std::uint32_t n_layer   = model::meta::qwen3::block_count;
     static constexpr std::uint32_t n_embd    = model::meta::qwen3::embedding_length;
@@ -37,18 +46,26 @@ struct Qwen3 {
     // The embedding has one row per token. Embd::holds below checks that the cast kept it.
     static constexpr auto n_vocab = static_cast<std::uint32_t>(token_embd.dims[1]);
 
-    // Each kind of matrix as a typed handle: the format its tensors' dtype selects, and its
-    // shape. A layer's kind takes layer 0's dtype, and the assertions below hold every layer to
-    // it.
+    // A matrix as a typed handle: the format its tensor's dtype selects, and its shape.
     using Embd   = Matrix<FormatOf<token_embd.dtype>, n_vocab, n_embd>;
     using Output = Matrix<FormatOf<output.dtype>, n_vocab, n_embd>;
-    using Q      = Matrix<FormatOf<layers[0].q.dtype>, n_head * head_dim, n_embd>;
-    using K      = Matrix<FormatOf<layers[0].k.dtype>, n_head_kv * head_dim, n_embd>;
-    using V      = Matrix<FormatOf<layers[0].v.dtype>, n_head_kv * head_dim, n_embd>;
-    using O      = Matrix<FormatOf<layers[0].o.dtype>, n_embd, n_head * head_dim>;
-    using Gate   = Matrix<FormatOf<layers[0].gate.dtype>, n_ff, n_embd>;
-    using Up     = Matrix<FormatOf<layers[0].up.dtype>, n_ff, n_embd>;
-    using Down   = Matrix<FormatOf<layers[0].down.dtype>, n_embd, n_ff>;
+    // A kind of layer: its seven matrices, each in the format of the dtype D gives it.
+    template <Qwen3Dtypes D>
+    struct Block {
+        static constexpr Qwen3Dtypes dtypes = D;
+        using Q    = Matrix<FormatOf<D.q>, n_head * head_dim, n_embd>;
+        using K    = Matrix<FormatOf<D.k>, n_head_kv * head_dim, n_embd>;
+        using V    = Matrix<FormatOf<D.v>, n_head_kv * head_dim, n_embd>;
+        using O    = Matrix<FormatOf<D.o>, n_embd, n_head * head_dim>;
+        using Gate = Matrix<FormatOf<D.gate>, n_ff, n_embd>;
+        using Up   = Matrix<FormatOf<D.up>, n_ff, n_embd>;
+        using Down = Matrix<FormatOf<D.down>, n_embd, n_ff>;
+    };
+    // Layer L's kind, from its own tensors' dtypes, and the layers as runs of one kind.
+    template <std::size_t L>
+    using BlockAt = Block<dtypes_of(model::layers[L])>;
+    static constexpr auto run_table = run_lengths(model::layers, dtypes_of);
+    using Runs                      = RunsOf<run_table, BlockAt>;
 };
 static_assert(ModelSpec<Qwen3>);
 // The name config/build.hpp reads: the model type of the architecture this header is for.
@@ -86,55 +103,59 @@ static_assert(format_registered<Qwen3::token_embd.dtype>,
               "token_embd.weight: no weight format is registered for its dtype");
 static_assert(format_registered<Qwen3::output.dtype>,
               "output.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].q.dtype>,
-              "attn_q.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].k.dtype>,
-              "attn_k.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].v.dtype>,
-              "attn_v.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].o.dtype>,
-              "attn_output.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].gate.dtype>,
-              "ffn_gate.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].up.dtype>,
-              "ffn_up.weight: no weight format is registered for its dtype");
-static_assert(format_registered<Qwen3::layers[0].down.dtype>,
-              "ffn_down.weight: no weight format is registered for its dtype");
+
+// Each layer against its own kind: its run's. A matrix needs a format for its dtype, then is
+// that kind's matrix: the dtype, dims {columns, rows}, whole blocks of the format and the byte
+// count. One assertion per tensor, which names it; the instantiation names the run.
+template <class R>
+struct LayersHoldTheirKind {
+    using B = typename R::kind;
+    static_assert(format_registered<B::dtypes.q>,
+                  "attn_q.weight: no weight format is registered for its dtype");
+    static_assert(format_registered<B::dtypes.k>,
+                  "attn_k.weight: no weight format is registered for its dtype");
+    static_assert(format_registered<B::dtypes.v>,
+                  "attn_v.weight: no weight format is registered for its dtype");
+    static_assert(format_registered<B::dtypes.o>,
+                  "attn_output.weight: no weight format is registered for its dtype");
+    static_assert(format_registered<B::dtypes.gate>,
+                  "ffn_gate.weight: no weight format is registered for its dtype");
+    static_assert(format_registered<B::dtypes.up>,
+                  "ffn_up.weight: no weight format is registered for its dtype");
+    static_assert(format_registered<B::dtypes.down>,
+                  "ffn_down.weight: no weight format is registered for its dtype");
+    static constexpr std::size_t first = R::first, count = R::count;
+    static_assert(every_layer_holds<typename B::Q>(Qwen3::layers, first, count, &model::Layer::q),
+                  "attn_q.weight is not a matrix {n_embd, n_head * head_dim} of whole blocks");
+    static_assert(every_layer_holds<typename B::K>(Qwen3::layers, first, count, &model::Layer::k),
+                  "attn_k.weight is not a matrix {n_embd, n_head_kv * head_dim} of whole blocks");
+    static_assert(every_layer_holds<typename B::V>(Qwen3::layers, first, count, &model::Layer::v),
+                  "attn_v.weight is not a matrix {n_embd, n_head_kv * head_dim} of whole blocks");
+    static_assert(every_layer_holds<typename B::O>(Qwen3::layers, first, count, &model::Layer::o),
+                  "attn_output.weight is not a matrix {n_head * head_dim, n_embd} of whole blocks");
+    static_assert(
+        every_layer_holds<typename B::Gate>(Qwen3::layers, first, count, &model::Layer::gate),
+        "ffn_gate.weight is not a matrix {n_embd, n_ff} of whole blocks");
+    static_assert(every_layer_holds<typename B::Up>(Qwen3::layers, first, count, &model::Layer::up),
+                  "ffn_up.weight is not a matrix {n_embd, n_ff} of whole blocks");
+    static_assert(
+        every_layer_holds<typename B::Down>(Qwen3::layers, first, count, &model::Layer::down),
+        "ffn_down.weight is not a matrix {n_ff, n_embd} of whole blocks");
+    static constexpr bool ok = true;
+};
+template <class... Rs>
+constexpr bool every_layer_holds_its_kind(LayerRuns<Rs...>) {
+    return (LayersHoldTheirKind<Rs>::ok && ...);
+}
+static_assert(every_layer_holds_its_kind(Qwen3::Runs{}));
 static_assert(ModelMatrices<Qwen3>);
 
-// The embedding and the output matrix are their handles: the dtype, dims {columns, rows},
-// whole blocks of the format and the byte count. A tied file's output is token_embd.weight.
+// The embedding and the output matrix are their handles. A tied file's output is
+// token_embd.weight.
 static_assert(Qwen3::Embd::holds(Qwen3::token_embd),
               "token_embd.weight is not a matrix {n_embd, n_vocab} of whole blocks of its format");
 static_assert(Qwen3::tied_output || Qwen3::Output::holds(Qwen3::output),
               "output.weight is not a matrix {n_embd, n_vocab} of whole blocks of its format");
-
-// Every layer's tensor of a kind has layer 0's dtype and is that kind's matrix.
-static_assert(layers_share_dtype(Qwen3::layers, &model::Layer::q) &&
-                  layers_share_dtype(Qwen3::layers, &model::Layer::k) &&
-                  layers_share_dtype(Qwen3::layers, &model::Layer::v) &&
-                  layers_share_dtype(Qwen3::layers, &model::Layer::o) &&
-                  layers_share_dtype(Qwen3::layers, &model::Layer::gate) &&
-                  layers_share_dtype(Qwen3::layers, &model::Layer::up) &&
-                  layers_share_dtype(Qwen3::layers, &model::Layer::down),
-              // shortcut: one format per kind of matrix; a file whose layers differ needs a
-              // layer type per combination of formats.
-              "a kind of matrix has one dtype in layer 0 and another in a later layer: layers "
-              "of mixed formats are not supported yet");
-static_assert(every_layer_holds<Qwen3::Q>(Qwen3::layers, &model::Layer::q),
-              "attn_q.weight is not a matrix {n_embd, n_head * head_dim} of whole blocks");
-static_assert(every_layer_holds<Qwen3::K>(Qwen3::layers, &model::Layer::k),
-              "attn_k.weight is not a matrix {n_embd, n_head_kv * head_dim} of whole blocks");
-static_assert(every_layer_holds<Qwen3::V>(Qwen3::layers, &model::Layer::v),
-              "attn_v.weight is not a matrix {n_embd, n_head_kv * head_dim} of whole blocks");
-static_assert(every_layer_holds<Qwen3::O>(Qwen3::layers, &model::Layer::o),
-              "attn_output.weight is not a matrix {n_head * head_dim, n_embd} of whole blocks");
-static_assert(every_layer_holds<Qwen3::Gate>(Qwen3::layers, &model::Layer::gate),
-              "ffn_gate.weight is not a matrix {n_embd, n_ff} of whole blocks");
-static_assert(every_layer_holds<Qwen3::Up>(Qwen3::layers, &model::Layer::up),
-              "ffn_up.weight is not a matrix {n_embd, n_ff} of whole blocks");
-static_assert(every_layer_holds<Qwen3::Down>(Qwen3::layers, &model::Layer::down),
-              "ffn_down.weight is not a matrix {n_ff, n_embd} of whole blocks");
 
 // A norm weight is an F32 vector.
 constexpr bool is_norm(const Tensor& t, std::size_t n) {

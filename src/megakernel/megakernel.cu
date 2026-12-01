@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
+#include <type_traits>
 
 namespace mk {
 namespace {
@@ -33,26 +35,17 @@ template <MegakernelConfig C>
 constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
 
 // Where each tensor starts, as constants in the kernel. A matrix is its typed handle, so the
-// kernel reads its format and shape from the type.
-template <ModelMatrices M>
+// kernel reads its format and shape from the type. A layer's matrices are its kind's handle
+// types (Step's B) around these offsets, so one table of values serves every kind.
 struct LayerOffsets {
-    std::uint64_t    attn_norm;
-    typename M::Q    q;
-    typename M::K    k;
-    typename M::V    v;
-    std::uint64_t    q_norm, k_norm;
-    typename M::O    o;
-    std::uint64_t    ffn_norm;
-    typename M::Gate gate;
-    typename M::Up   up;
-    typename M::Down down;
+    std::uint64_t attn_norm, q, k, v, q_norm, k_norm, o, ffn_norm, gate, up, down;
 };
 template <MegakernelConfig C>
 struct Offsets {
-    LayerOffsets<typename C::Model>  layer[C::Model::n_layer];
-    typename C::Model::Embd          token_embd;
-    std::uint64_t                    output_norm;
-    typename C::Model::Output        output;
+    LayerOffsets              layer[C::Model::n_layer];
+    typename C::Model::Embd   token_embd;
+    std::uint64_t             output_norm;
+    typename C::Model::Output output;
 };
 template <MegakernelConfig C>
 constexpr Offsets<C> make_offsets() {
@@ -60,9 +53,9 @@ constexpr Offsets<C> make_offsets() {
     Offsets<C> o{};
     for (std::size_t l = 0; l < M::n_layer; ++l) {
         const auto& t = M::layers[l];
-        o.layer[l]    = {t.attn_norm.offset, {t.q.offset},      {t.k.offset},  {t.v.offset},
-                         t.q_norm.offset,    t.k_norm.offset,   {t.o.offset},  t.ffn_norm.offset,
-                         {t.gate.offset},    {t.up.offset},     {t.down.offset}};
+        o.layer[l]    = {t.attn_norm.offset, t.q.offset,      t.k.offset, t.v.offset,
+                         t.q_norm.offset,    t.k_norm.offset, t.o.offset, t.ffn_norm.offset,
+                         t.gate.offset,      t.up.offset,     t.down.offset};
     }
     o.token_embd  = {M::token_embd.offset};
     o.output_norm = M::output_norm.offset;
@@ -371,11 +364,11 @@ __device__ void attention_merge(unsigned kv_head, unsigned pos, const AttnPartia
     out->kqv_out[(kv_head * kGroup<C> + h) * M::head_dim + i] = value / total;
 }
 
-// What a phase of one layer works on.
-template <MegakernelConfig C>
+// What a phase of one layer of kind B works on.
+template <MegakernelConfig C, class B>
 struct Step {
     const std::byte*                     base;
-    const LayerOffsets<typename C::Model>* w; // where the layer's tensors start
+    const LayerOffsets*                  w;   // where the layer's tensors start
     const LayerTrace<typename C::Model>* in;  // what the phases read
     LayerTrace<typename C::Model>*       out; // what they write: the same trace in a normal step
     const float*                         x;   // the residual stream entering the layer
@@ -389,18 +382,18 @@ struct Step {
 };
 
 // What each phase of phases.hpp does, for the calling thread.
-template <MegakernelConfig C>
-__device__ void run(QkvPhase, const Step<C>& s) {
+template <MegakernelConfig C, class B>
+__device__ void run(QkvPhase, const Step<C, B>& s) {
     using M       = typename C::Model;
     auto* const a = s.out;
     load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(s.w->q, s.base, s.xs, [a](unsigned r, float y) { a->Qcur[r] = y; });
-    for_rows<C>(s.w->k, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
-    for_rows<C>(s.w->v, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
+    for_rows<C>(typename B::Q{s.w->q}, s.base, s.xs, [a](unsigned r, float y) { a->Qcur[r] = y; });
+    for_rows<C>(typename B::K{s.w->k}, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
+    for_rows<C>(typename B::V{s.w->v}, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
 }
 
-template <MegakernelConfig C>
-__device__ void run(AttentionPartPhase, const Step<C>& s) {
+template <MegakernelConfig C, class B>
+__device__ void run(AttentionPartPhase, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
     if (blockIdx.x / kKvHeads < kMembers<C>) {
         attention_part<C>(blockIdx.x % kKvHeads, blockIdx.x / kKvHeads, s.in,
@@ -409,130 +402,161 @@ __device__ void run(AttentionPartPhase, const Step<C>& s) {
     }
 }
 
-template <MegakernelConfig C>
-__device__ void run(AttentionMergePhase, const Step<C>& s) {
+template <MegakernelConfig C, class B>
+__device__ void run(AttentionMergePhase, const Step<C, B>& s) {
     if (blockIdx.x < C::Model::n_head_kv) {
         attention_merge<C>(blockIdx.x, s.pos, s.partials + blockIdx.x, s.out);
     }
 }
 
-template <MegakernelConfig C>
-__device__ void run(OutputPhase, const Step<C>& s) {
+template <MegakernelConfig C, class B>
+__device__ void run(OutputPhase, const Step<C, B>& s) {
     auto* const        a = s.out;
     const float* const x = s.x;
     load<C>(s.in->kqv_out, kQ<C>, s.xs);
-    for_rows<C>(s.w->o, s.base, s.xs,
+    for_rows<C>(typename B::O{s.w->o}, s.base, s.xs,
                 [a, x](unsigned r, float y) { a->ffn_inp[r] = y + fresh(x + r); });
 }
 
-template <MegakernelConfig C>
-__device__ void run(FfnPhase, const Step<C>& s) {
+template <MegakernelConfig C, class B>
+__device__ void run(FfnPhase, const Step<C, B>& s) {
     using M                  = typename C::Model;
     constexpr unsigned kEmbd = M::n_embd;
     load_normed<C>(s.in->ffn_inp, f32_at(s.base, s.w->ffn_norm), kEmbd, s.xs, s.scratch);
-    const auto* const gate = s.w->gate.row(s.base, 0);
-    const auto* const up   = s.w->up.row(s.base, 0);
+    const auto* const gate = typename B::Gate{s.w->gate}.row(s.base, 0);
+    const auto* const up   = typename B::Up{s.w->up}.row(s.base, 0);
     const Rows        mine = my_rows<C>(M::n_ff);
     for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float g = M::Gate::Format::template dot<kEmbd>(
-            gate + std::size_t{r} * M::Gate::row_blocks, s.xs);
+        const float g = B::Gate::Format::template dot<kEmbd>(
+            gate + std::size_t{r} * B::Gate::row_blocks, s.xs);
         const float u =
-            M::Up::Format::template dot<kEmbd>(up + std::size_t{r} * M::Up::row_blocks, s.xs);
+            B::Up::Format::template dot<kEmbd>(up + std::size_t{r} * B::Up::row_blocks, s.xs);
         if (threadIdx.x % warp_size == 0) {
             s.out->ffn_swiglu[r] = g / (1.0f + expf(-g)) * u;
         }
     }
 }
 
-template <MegakernelConfig C>
-__device__ void run(DownPhase, const Step<C>& s) {
+template <MegakernelConfig C, class B>
+__device__ void run(DownPhase, const Step<C, B>& s) {
     using M             = typename C::Model;
     auto* const       a = s.out;
     const auto* const i = s.in;
     load<C>(i->ffn_swiglu, M::n_ff, s.xs);
-    for_rows<C>(s.w->down, s.base, s.xs,
+    for_rows<C>(typename B::Down{s.w->down}, s.base, s.xs,
                 [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
 }
 
-// A phase of a layer: its effects say what it touches, and run does it.
-template <class P, class C>
-concept Phase = requires(const Step<C>& s) {
+// A phase of a layer of kind B: its effects say what it touches, and run does it.
+template <class P, class C, class B>
+concept Phase = requires(const Step<C, B>& s) {
     typename P::template effects<C>;
     { run(P{}, s) } -> std::same_as<void>;
 };
 
+// What a kind of layer must satisfy, proven once for each kind of the build's model, one fact
+// per assertion. Of its layer, the generator finds LayerPhases' cut, and no shorter one exists.
+// Each matrix's format reads whole steps of a row, and each row starts on that format's
+// alignment: a matrix starts on general.alignment and its rows are whole steps apart.
+template <MegakernelConfig C, class B>
+struct KindProven {
+    using Ops = LayerOps<C, B>;
+    static_assert(fusion::greedy_cut<Ops>() == fusion::Flat<Ops>::values.written,
+                  "the generator cuts LayerPhases' ops, in their order, into other phases than "
+                  "LayerPhases");
+    static_assert(fusion::min_phases<Ops>() == LayerPhases::count,
+                  "LayerPhases has more phases than its ops need");
+    static_assert(whole_steps(B::Q::cols, B::Q::Format::step),
+                  "attn_q.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(B::K::cols, B::K::Format::step),
+                  "attn_k.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(B::V::cols, B::V::Format::step),
+                  "attn_v.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(B::O::cols, B::O::Format::step),
+                  "attn_output.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(B::Gate::cols, B::Gate::Format::step),
+                  "ffn_gate.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(B::Up::cols, B::Up::Format::step),
+                  "ffn_up.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(B::Down::cols, B::Down::Format::step),
+                  "ffn_down.weight: its format's row-kernel step does not divide its width");
+    static_assert(rows_aligned<typename B::Q>(model::alignment) &&
+                      rows_aligned<typename B::K>(model::alignment) &&
+                      rows_aligned<typename B::V>(model::alignment) &&
+                      rows_aligned<typename B::O>(model::alignment) &&
+                      rows_aligned<typename B::Gate>(model::alignment) &&
+                      rows_aligned<typename B::Up>(model::alignment) &&
+                      rows_aligned<typename B::Down>(model::alignment),
+                  "general.alignment or a row's bytes is not a multiple of the alignment a "
+                  "matrix's format reads its rows at");
+    static constexpr bool ok = true;
+};
+template <MegakernelConfig C, class... Rs>
+constexpr bool every_kind_proven(LayerRuns<Rs...>) {
+    return (KindProven<C, typename Rs::kind>::ok && ...);
+}
+
 // The step, proven from its declarations for the build's model and grid: no phase has a hazard
 // between blocks, every buffer is written before it is read (the embedding enters the first
-// layer, the last layer's l_out enters the logits), and no two buffer types share an id. Of a
-// layer, the generator finds LayerPhases' cut, and no shorter one exists.
+// layer, the last layer's l_out enters the logits), and no two buffer types share an id; each
+// kind's layer once. Then each kind's own facts.
 static_assert(fusion::Valid<fusion::Once<StepOps<BuildConfig>>>::ok);
 static_assert(fusion::DistinctIds<fusion::Once<StepOps<BuildConfig>>>::ok);
-static_assert(fusion::greedy_cut<LayerOps<BuildConfig>>() ==
-                  fusion::Flat<LayerOps<BuildConfig>>::values.written,
-              "the generator cuts LayerPhases' ops, in their order, into other phases than "
-              "LayerPhases");
-static_assert(fusion::min_phases<LayerOps<BuildConfig>>() == LayerPhases::count,
-              "LayerPhases has more phases than its ops need");
+static_assert(every_kind_proven<BuildConfig>(BuildModel::Runs{}));
 
 // Runs the phases of one layer, with a barrier after each.
-template <MegakernelConfig C, class... Ps>
-    requires(Phase<Ps, C> && ...)
-__device__ void run_layer(const Step<C>& s, MegaSync<C>* sync, unsigned& arrived,
+template <MegakernelConfig C, class B, class... Ps>
+    requires(Phase<Ps, C, B> && ...)
+__device__ void run_layer(const Step<C, B>& s, MegaSync<C>* sync, unsigned& arrived,
                           PhaseList<Ps...>) {
     ((run(Ps{}, s), barrier<C>(sync, arrived += Grid<C>::blocks)), ...);
+}
+
+// How many kinds of layer runs Rs hold, and model M.
+template <class... Rs>
+constexpr std::size_t kinds_of(LayerRuns<Rs...>) {
+    return std::tuple_size_v<typename fusion::Unique<std::tuple<>, typename Rs::kind...>::type>;
+}
+template <ModelMatrices M>
+constexpr std::size_t kKinds = kinds_of(typename M::Runs{});
+// A kind's layer out of line: one copy of its code, called for each layer of the kind, where
+// inline would copy it into every run. Only for a model of more than one kind, whose kernel
+// it shrinks: ptxas, for a 512-wide model of 3 kinds in 4 runs, gives 8,976 SASS instructions
+// and 86 registers out of line against 15,160 and 110 inline, with no stack and no spill. The
+// Step goes by value: by reference it costs a 96-byte stack frame.
+template <MegakernelConfig C, class B>
+__device__ __noinline__ unsigned run_layer_out_of_line(const Step<C, B> s, MegaSync<C>* sync,
+                                                       unsigned arrived) {
+    run_layer(s, sync, arrived, LayerPhases{});
+    return arrived;
 }
 
 // One decode step. out is the trace the phases write, in the trace they read: the same one
 // in a normal step. The launch bounds make the compiler fit the grid's blocks on one SM.
 template <MegakernelConfig C>
-__global__ void __launch_bounds__(C::threads, Grid<C>::blocks_per_sm)
+__global__ void __launch_bounds__(Grid<C>::threads, Grid<C>::blocks_per_sm)
 megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename C::Model>* in,
            typename C::Kv::Bits* k_cache, typename C::Kv::Bits* v_cache, const float* rope,
            AttnPartial<C>* partials, MegaSync<C>* sync, unsigned token, unsigned pos,
            unsigned epoch) {
     using M = typename C::Model;
-    // What this grid and each matrix's format must satisfy to run this model, one fact per
-    // assertion. A format's row kernel takes whole steps of a row.
-    static_assert(whole_steps(M::Q::cols, M::Q::Format::step),
-                  "attn_q.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(M::K::cols, M::K::Format::step),
-                  "attn_k.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(M::V::cols, M::V::Format::step),
-                  "attn_v.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(M::O::cols, M::O::Format::step),
-                  "attn_output.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(M::Gate::cols, M::Gate::Format::step),
-                  "ffn_gate.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(M::Up::cols, M::Up::Format::step),
-                  "ffn_up.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(M::Down::cols, M::Down::Format::step),
-                  "ffn_down.weight: its format's row-kernel step does not divide its width");
+    // What this grid and the output matrix's format must satisfy to run this model, one fact
+    // per assertion; each kind's matrices are KindProven's.
     static_assert(whole_steps(M::Output::cols, M::Output::Format::step),
                   "the output matrix: its format's row-kernel step does not divide its width");
     // Grid<C> proves that every KV head has a block, that its blocks fit an SM and that
-    // rows_of's products fit 32 bits, for any blocks per SM in its range.
+    // rows_of's products fit 32 bits, for any blocks per SM in its range, and its threads are
+    // what attention states it needs.
     static_assert(M::head_dim % warp_size == 0,
                   "head_dim is not a multiple of the warp size: attention gives each lane of a "
                   "warp head_dim / warp size of a head's dimensions");
-    static_assert(one_thread_per_group_dimension(Grid<C>::threads, kGroup<C>, M::head_dim),
-                  "attention needs one thread per dimension of each query head of a group: set "
-                  "threads to n_head / n_head_kv * head_dim");
     static_assert(partitions(rows_of, kQ<C>, Grid<C>::warps) &&
                       partitions(rows_of, kKvPerPos<C>, Grid<C>::warps) &&
                       partitions(rows_of, M::n_embd, Grid<C>::warps) &&
                       partitions(rows_of, M::n_ff, Grid<C>::warps) &&
                       partitions(rows_of, M::n_vocab, Grid<C>::warps),
                   "rows_of gives a row of a matrix no warp, or more than one");
-    // A matrix starts on general.alignment and its rows are whole steps apart, so each row
-    // starts on its format's alignment.
-    static_assert(rows_aligned<typename M::Q>(model::alignment) &&
-                      rows_aligned<typename M::K>(model::alignment) &&
-                      rows_aligned<typename M::V>(model::alignment) &&
-                      rows_aligned<typename M::O>(model::alignment) &&
-                      rows_aligned<typename M::Gate>(model::alignment) &&
-                      rows_aligned<typename M::Up>(model::alignment) &&
-                      rows_aligned<typename M::Down>(model::alignment) &&
-                      rows_aligned<typename M::Output>(model::alignment),
+    static_assert(rows_aligned<typename M::Output>(model::alignment),
                   "general.alignment or a row's bytes is not a multiple of the alignment a "
                   "matrix's format reads its rows at");
     // What the GPU must hold.
@@ -569,14 +593,18 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     barrier<C>(sync, arrived += kBlocks);
 
     const float* x = in->embd; // the residual stream
-    for (unsigned l = 0; l < M::n_layer; ++l) {
+    for_each_layer(typename M::Runs{}, [&]<class B>(std::type_identity<B>, unsigned l) {
         const std::size_t cache = std::size_t{l} * C::n_ctx * kKvPerPos<C>;
-        const Step<C>     s{base,     &offsets.layer[l], &in->layers[l], &out->layers[l],
+        const Step<C, B>  s{base,     &offsets.layer[l], &in->layers[l], &out->layers[l],
                             x,        k_cache + cache,   v_cache + cache, rope,
                             pos,      partials,          xs,              scratch};
-        run_layer(s, sync, arrived, LayerPhases{});
+        if constexpr (kKinds<M> == 1) {
+            run_layer(s, sync, arrived, LayerPhases{});
+        } else {
+            arrived = run_layer_out_of_line(s, sync, arrived);
+        }
         x = in->layers[l].l_out;
-    }
+    });
 
     // The logits of the normed stream, and each block's best one. A later row wins only if
     // it is strictly larger, so the first maximum wins, as in llama.cpp's greedy sampler.
@@ -670,7 +698,7 @@ Megakernel<C>::make(const VerifiedDevice<typename C::Gpu>&) {
     // each SM can keep its share of the grid resident.
     int resident = 0;
     MK_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, megakernel<C>,
-                                                         static_cast<int>(C::threads), 0));
+                                                         static_cast<int>(Grid<C>::threads), 0));
     if (resident < static_cast<int>(Grid<C>::blocks_per_sm)) {
         return CudaError{"megakernel", "the GPU cannot keep the whole grid resident"};
     }

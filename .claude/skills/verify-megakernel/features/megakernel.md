@@ -130,6 +130,20 @@ Preconditions:
     assertion failed with "general.alignment or a row's bytes is not a multiple of the
     alignment a matrix's format reads its rows at"`. BF16's row kernel loads 16-byte words,
     and every matrix starts 8 bytes past a multiple of 16.
+- **Layers of several formats.** A layer's formats are its own tensors' dtypes: equal
+  neighbours form a run of one kind (`Qwen3::Runs`), and the kernel runs each kind's layer
+  out of line once the model has more than one kind. Run `RUN_ID=<id> $V craft qwen3 mixed 512
+  1536 4 2 128 5 1024 '*@2=Q8_0' 'ffn_down@3=Q8_0'`: layers 0, 1 and 4 in BF16, layer 2 in
+  Q8_0, layer 3 with `ffn_down` alone in Q8_0, so 3 kinds in 4 runs. Build it as in "Other
+  shapes", with `megakernel_test`, and run `$F --megakernel --check --generate 700
+  $S/craft/mixed.gguf.tokens.txt` and `ctest --test-dir $S/engine-build -R Watchdog` (the
+  `megakernel.*` tests read the planets prompt, outside this vocabulary). Expect `within
+  tolerance` at every position, the same tokens from `run-engine decode` as from the
+  reference pass, and the watchdog passing. Measured on
+  2026-12-01, compile only: no warning; ptxas gives the megakernel 86 registers, no spill,
+  no stack, 17,664 bytes of shared memory and 8,976 SASS instructions (15,160 and 110
+  registers with every kind inline; 4,632 and 109 for the same shape all in BF16). Not yet
+  run on a GPU.
 - **Capacity.** In a scratch copy (`git archive HEAD | tar -x -C $S/cap`), make one edit,
   then configure it for Qwen and build `engine`:
   - `sms = 1` in `Rtx4070TiSuper` (`src/config/gpu_catalogue.hpp`), configured with

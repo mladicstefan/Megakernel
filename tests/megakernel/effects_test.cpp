@@ -175,4 +175,49 @@ static_assert(state_bytes_per_position(Launch<Run<1, Prologue>>{}) == 0);
 static_assert(
     std::is_same_v<Once<L>, std::tuple<Fill, Barrier, Update, Barrier, Snapshot, Barrier>>);
 static_assert(Valid<Once<L>>::ok);
+// A schedule that two runs repeat, as a kind of layer two runs have, is in it once.
+// Every repetition still counts: its barriers, and the State buffers of each layer it runs.
+using Other = Seq<ReadRows, Barrier>;
+using Again = Launch<Run<1, Prologue>, Run<3, Layer>, Run<2, Other>, Run<4, Layer>>;
+static_assert(std::is_same_v<Once<Again>, std::tuple<Fill, Barrier, Update, Barrier, Snapshot,
+                                                     Barrier, ReadRows, Barrier>>);
+static_assert(barriers(Again{}) == 1 + 3 * 2 + 2 + 4 * 2);
+static_assert(state_bytes_per_position(Again{}) == 7 * 6);
+
+// The threads of a block: the one count every op that states one states. Ops that state none,
+// or any_threads, run on any.
+struct Split256 {
+    using effects                     = Effects<Wr<G1, Rows<8>>>;
+    static constexpr unsigned threads = 256;
+};
+struct Also256 {
+    using effects                     = Effects<Rd<G1, Rows<8>>>;
+    static constexpr unsigned threads = 256;
+};
+struct Split512 {
+    using effects                     = Effects<Rd<G1, Rows<8>>>;
+    static constexpr unsigned threads = 512;
+};
+struct AnyCount {
+    using effects                     = Effects<Rd<G1, Rows<8>>>;
+    static constexpr unsigned threads = any_threads;
+};
+static_assert(threads_of<Split256>() == 256 && threads_of<ReadRows>() == any_threads &&
+              threads_of<AnyCount>() == any_threads);
+constexpr bool same(BlockSize s, BlockSize t) {
+    return s.count == t.count && s.a == t.a && s.b == t.b && s.conflict == t.conflict;
+}
+// Two ops that agree, around ops that take any count.
+static_assert(same(block_size(std::tuple<ReadRows, Split256, AnyCount, Also256>{}),
+                   {256, 1, 1, false}));
+static_assert(BlockThreads<Seq<ReadRows, Split256, Barrier, AnyCount, Also256>>::value == 256);
+// One op that states a count sets it.
+static_assert(BlockThreads<Seq<AnyCount, Barrier, Split512>>::value == 512);
+// Two that disagree: the first that states one and the first that states another, as
+// ThreadsAgree names them (tests/megakernel/neg/threads.cpp).
+static_assert(same(block_size(std::tuple<AnyCount, Split256, Also256, Split512, Split256>{}),
+                   {256, 1, 3, true}));
+// None states a count: no block size, which BlockThreads refuses.
+static_assert(same(block_size(std::tuple<ReadRows, AnyCount>{}), {}));
+static_assert(same(block_size(std::tuple<>{}), {}));
 } // namespace

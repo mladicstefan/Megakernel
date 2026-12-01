@@ -100,22 +100,13 @@ struct Matrix {
                whole_blocks() && t.bytes == Rows * row_bytes;
     }
 };
-// Whether every layer's tensor of one kind (a member of the layer table's Layer) has layer
-// 0's dtype, so one handle type serves all the layers.
-template <class Layers, class Field>
-constexpr bool layers_share_dtype(const Layers& layers, Field field) {
-    for (const auto& l : layers) {
-        if ((l.*field).dtype != (layers[0].*field).dtype) {
-            return false;
-        }
-    }
-    return true;
-}
-// Whether every layer's tensor of one kind is matrix Mat.
+// Whether layers first to first + count - 1 of a layer table each hold matrix Mat in their
+// tensor `field` (a member of the table's Layer): the layers of one run of a kind.
 template <class Mat, class Layers, class Field>
-constexpr bool every_layer_holds(const Layers& layers, Field field) {
-    for (const auto& l : layers) {
-        if (!Mat::holds(l.*field)) {
+constexpr bool every_layer_holds(const Layers& layers, std::size_t first, std::size_t count,
+                                 Field field) {
+    for (std::size_t l = first; l < first + count; ++l) {
+        if (!Mat::holds(layers[l].*field)) {
             return false;
         }
     }

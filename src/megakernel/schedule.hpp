@@ -57,13 +57,6 @@ MK_HOST_DEVICE constexpr bool each_kv_head_has_a_block(unsigned blocks, unsigned
     return blocks >= kv_heads;
 }
 
-// Whether a block has one thread for each dimension of each query head of a group, which is
-// how the attention merges split their work.
-MK_HOST_DEVICE constexpr bool one_thread_per_group_dimension(unsigned threads, unsigned group,
-                                                             unsigned head_dim) {
-    return threads == group * head_dim;
-}
-
 // Whether a block's static shared memory is within CUDA's limit for __shared__ variables, on
 // every GPU.
 MK_HOST_DEVICE constexpr bool fits_static_shared_memory(std::uint64_t block_bytes) {

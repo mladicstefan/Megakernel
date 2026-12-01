@@ -126,25 +126,26 @@ struct Layer {
     Tensor q;
 };
 
-TEST(Layers, ShareADtypeWhenEveryLayerHasLayerZeros) {
-    constexpr Layer same[] = {{tensor(DType::BF16, 1024, 3, 6144)},
-                              {tensor(DType::BF16, 1024, 3, 6144)}};
-    EXPECT_TRUE(layers_share_dtype(same, &Layer::q));
-    EXPECT_TRUE(every_layer_holds<Bf16Matrix>(same, &Layer::q));
+// A run of layers holds its kind's matrix; a layer outside the run is another kind's business.
+TEST(Layers, ARunHoldsItsKindsMatrix) {
+    constexpr Layer mixed[] = {{tensor(DType::BF16, 1024, 3, 6144)},
+                               {tensor(DType::BF16, 1024, 3, 6144)},
+                               {tensor(DType::Q8_0, 1024, 3, 3264)}};
+    EXPECT_TRUE(every_layer_holds<Bf16Matrix>(mixed, 0, 2, &Layer::q));
+    EXPECT_TRUE((every_layer_holds<Matrix<Q8_0, 3, 1024>>(mixed, 2, 1, &Layer::q)));
 }
 
-TEST(Layers, ALaterLayerOfAnotherDtypeIsRefused) {
+TEST(Layers, ALayerOfAnotherDtypeInTheRunIsRefused) {
     constexpr Layer mixed[] = {{tensor(DType::BF16, 1024, 3, 6144)},
                                {tensor(DType::Q8_0, 1024, 3, 3264)}};
-    EXPECT_FALSE(layers_share_dtype(mixed, &Layer::q));
-    EXPECT_FALSE(every_layer_holds<Bf16Matrix>(mixed, &Layer::q));
+    EXPECT_FALSE(every_layer_holds<Bf16Matrix>(mixed, 0, 2, &Layer::q));
+    EXPECT_FALSE(every_layer_holds<Bf16Matrix>(mixed, 1, 1, &Layer::q));
 }
 
-TEST(Layers, ALaterLayerOfAnotherShapeIsRefused) {
+TEST(Layers, ALayerOfAnotherShapeInTheRunIsRefused) {
     constexpr Layer wide[] = {{tensor(DType::BF16, 1024, 3, 6144)},
                               {tensor(DType::BF16, 2048, 3, 12288)}};
-    EXPECT_TRUE(layers_share_dtype(wide, &Layer::q));
-    EXPECT_FALSE(every_layer_holds<Bf16Matrix>(wide, &Layer::q));
+    EXPECT_FALSE(every_layer_holds<Bf16Matrix>(wide, 0, 2, &Layer::q));
 }
 } // namespace
 } // namespace mk
