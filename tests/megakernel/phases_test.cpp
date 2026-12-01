@@ -136,6 +136,32 @@ TEST(SharedMemory, Qwen4BIsPast48KBEvenAtOneBlockPerSm) {
     EXPECT_TRUE(mk::fits_static_shared_memory(qwen_shared_bytes(2)));
 }
 
+TEST(SharedMemory, AStepPast48KBTakesDynamicSharedMemory) {
+    // Qwen3-4B's runs one block per SM: a second does not fit the SM's 102,400 bytes. Its
+    // 75,712 bytes are within the 101,376 a block may opt in to.
+    EXPECT_EQ(mk::Grid<Qwen4B>::range.highest, 1u);
+    EXPECT_EQ(mk::Grid<Qwen4B>::range.binds, mk::Limit::SharedPerSm);
+    EXPECT_EQ(mk::Grid<Qwen4B>::shared_bytes, 75712u);
+    EXPECT_TRUE(mk::Grid<Qwen4B>::dynamic_shared);
+    // Qwen3-0.6B's 23,008 bytes stay __shared__ variables.
+    EXPECT_EQ(mk::Grid<Qwen06>::shared_bytes, 23008u);
+    EXPECT_FALSE(mk::Grid<Qwen06>::dynamic_shared);
+}
+
+TEST(SharedMemory, EachBlockBufferHasItsPlaceInTheDynamicArray) {
+    // The Block buffers in the order the step first names them, each after the one before.
+    constexpr mk::fusion::GridShape g = mk::shape_of<Qwen4B>;
+    const auto at = [&]<class B>(std::type_identity<B>) {
+        return mk::fusion::shared_offset<B>(mk::StepOps<Qwen4B>{}, g);
+    };
+    EXPECT_EQ(at(std::type_identity<mk::buf::Xs<Qwen4B>>{}), 0u);
+    EXPECT_EQ(at(std::type_identity<mk::buf::Scratch>{}), 4u * 9728);
+    EXPECT_EQ(at(std::type_identity<mk::buf::AttnQ<Qwen4B>>{}), 4u * 9728 + 4 * 16);
+    // The pick's are the last: they end where the step's shared memory does.
+    EXPECT_EQ(at(std::type_identity<mk::buf::WarpToken>{}) + mk::buf::WarpToken::bytes(g),
+              mk::Grid<Qwen4B>::shared_bytes);
+}
+
 TEST(DeviceMemory, CountsTheKvCacheOfEveryLayer) {
     // K and V of 8 heads of 128 dimensions in BF16, for 28 layers: 114,688 bytes a position.
     EXPECT_EQ(mk::fusion::state_bytes_per_position(mk::StepOps<Qwen06>{}), 114688u);

@@ -566,6 +566,22 @@ template <class... Runs>
 constexpr std::uint64_t shared_bytes(Launch<Runs...>, const GridShape& g) {
     return block_bytes(BuffersOf<Once<Launch<Runs...>>>{}, g);
 }
+// Where Block buffer B starts when the launch's Block buffers share one array on grid g, as
+// dynamic shared memory: after those first seen before it, so the last ends at shared_bytes.
+template <class B, class... Bs>
+constexpr std::uint64_t block_offset(std::tuple<Bs...>, const GridShape& g) {
+    const bool          is_b[]  = {std::is_same_v<B, Bs>..., false};
+    const std::uint64_t bytes[] = {block_bytes_of<Bs>(g)..., 0};
+    std::uint64_t       at      = 0;
+    for (unsigned i = 0; i < sizeof...(Bs) && !is_b[i]; ++i) {
+        at += bytes[i];
+    }
+    return at;
+}
+template <class B, class... Runs>
+constexpr std::uint64_t shared_offset(Launch<Runs...>, const GridShape& g) {
+    return block_offset<B>(BuffersOf<Once<Launch<Runs...>>>{}, g);
+}
 
 // A State buffer's slot holds bytes_per_position for each position, or bytes.
 template <Buffer B>

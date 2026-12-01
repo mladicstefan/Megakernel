@@ -117,6 +117,13 @@ TEST(SharedMemory, StaticSharedMemoryStopsAt48KB) {
     EXPECT_FALSE(mk::fits_static_shared_memory(48 * 1024 + 1));
 }
 
+TEST(SharedMemory, ABlockMayOptInToItsGpusMaxDynamicSharedBytes) {
+    // The RTX 4070 Ti SUPER's sharedMemPerBlockOptin.
+    EXPECT_TRUE(mk::fits_block_shared_memory(101376, 101376));
+    EXPECT_FALSE(mk::fits_block_shared_memory(101377, 101376));
+    EXPECT_TRUE(mk::fits_block_shared_memory(48 * 1024 + 1, 101376));
+}
+
 TEST(SharedMemory, TheDriversReservePerBlockCounts) {
     // 4 blocks of 25,000 bytes are 100,000 bytes, and 104,096 with the reserve.
     EXPECT_TRUE(mk::fits_shared_memory(4, 25000, 0, kSharedPerSm));
@@ -131,6 +138,10 @@ using Ti = mk::Rtx4070TiSuper;
 template <unsigned Sms>
 struct TiWithSms : mk::Rtx4070TiSuper {
     static constexpr unsigned sms = Sms;
+};
+// A card whose blocks may opt in to 64 KB of shared memory, though an SM has 100.
+struct TiOptIn64K : mk::Rtx4070TiSuper {
+    static constexpr unsigned max_dynamic_shared_bytes = 65536;
 };
 // A block's shared memory that is the same on every grid.
 template <std::uint64_t Bytes>
@@ -157,6 +168,15 @@ TEST(BlocksPerSm, EachLimitCanEndTheRange) {
     // 66 SMs * 2 blocks * 8 warps * 4,000,000 rows is below 2^32; 3 blocks are past it.
     EXPECT_EQ(range_of(blocks_per_sm_range<Ti>(kThreads, kKvHeads, 4000000, flat<1024>)),
               std::tuple(1u, 2u, Limit::Split32Bits));
+    // A block of 75,712 bytes fits the SM's 102,400 once, but not the 65,536 it may opt in to.
+    EXPECT_EQ(range_of(blocks_per_sm_range<Ti>(512, kKvHeads, kVocab, flat<75712>)),
+              std::tuple(1u, 1u, Limit::SharedPerSm));
+    EXPECT_EQ(range_of(blocks_per_sm_range<TiOptIn64K>(512, kKvHeads, kVocab, flat<75712>)),
+              std::tuple(1u, 0u, Limit::SharedPerBlock));
+    // Shared memory that grows with the blocks per SM: 30,000 bytes and 20,000 more for each.
+    constexpr auto growing = [](unsigned b) { return std::uint64_t{30000} + 20000 * b; };
+    EXPECT_EQ(range_of(blocks_per_sm_range<TiOptIn64K>(kThreads, kKvHeads, kVocab, growing)),
+              std::tuple(1u, 1u, Limit::SharedPerBlock));
 }
 
 TEST(BlocksPerSm, ACardWithFewerSmsThanKvHeadsStartsHigher) {
