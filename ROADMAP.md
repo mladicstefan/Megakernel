@@ -131,7 +131,8 @@ tokens/s are measured, and a prompt of the full context length runs without erro
   runs with only `-DMODEL_GGUF`, checked on crafted files; no real second size has run)
 
 Done when each needs only a different `model.hpp` and configuration type, with no edit to
-kernel code, and each has its own measured table.
+kernel code, and each has its own measured table. The design and its feature stack:
+`docs/FUSION.md`.
 
 ## Open items (accepted for now)
 

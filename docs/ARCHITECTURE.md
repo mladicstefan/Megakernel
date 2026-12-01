@@ -104,13 +104,17 @@ runs of `forward --megakernel --generate 128`.
 | 8 | Q/K norm and the RoPE pairing become the architecture's policies. Tied output weights fall back to the embedding. `gguf2hpp` skips a key it cannot name. | a second architecture |
 | 9 | Test fixtures are keyed by the model. | a second model's tests |
 
+Steps 5 and 9, and step 8's tied output and unnameable key, are features 7, 3 and 2 of
+`docs/FUSION.md`, which also moves `blocks_per_sm` from the GPU type into `EngineConfig`.
+
 Then the first real uses, each a feature of its own: a Llama model with its llama.cpp
 dump, and the RTX 5070 measured on the card.
 
 ## What this design leaves out
 
 - **Unrolling the layers, or a tensor's offset as a template argument.** That is 196
-  instantiations of the row loop for one table load saved per phase.
+  instantiations of the row loop for one table load saved per phase. `docs/FUSION.md`
+  overturns the unrolling in part: one body per (block kind, formats) signature.
 - **A graph description shared by the reference pass and the megakernel.** The reference
   pass is useful because it is independent. A shared description would fail in both at once.
 - **Teaching `gguf2hpp` about architectures.** The tool stays ignorant of the engine.
