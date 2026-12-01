@@ -8,6 +8,8 @@ same bytes.
 
 - `gen-toy`: toy.gguf gives a header with 2 tensors and its metadata.
 - `gen-qwen`: the Qwen model gives a header with 311 tensors and a 28-entry layer table.
+- `gen-hybrid`: a model with two kinds of layer and keys C++ cannot name (Qwen3.5-9B) gives a
+  header whose `Layer` holds every field any layer has, absent ones as `{}`.
 - `gen-deterministic`: two runs give byte-identical output.
 - `gen-compiles`: the header compiles with g++ (warnings as errors) and with nvcc, and
   `mk::find` resolves a tensor at compile time.
@@ -35,6 +37,12 @@ Preconditions:
   `std::array<mk::Tensor, 311> tensors`, `struct Layer` and `layers[28]`.
 - **Qwen compiles.** Run `RUN_ID=<id> $V compile build/verify-evidence/<id>/qwen.hpp qwen`.
   Expect `g++=0 nvcc=0` and `probe: tensors=311 first=output.weight bytes=311164928`.
+- **Hybrid.** When `/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf` exists, run
+  `RUN_ID=<id> $V gen <that path> q35`, then `compile build/verify-evidence/<id>/q35.hpp q35`.
+  Expect `exit=0`, `g++=0 nvcc=0`, `layers[32]`, a 20-field `struct Layer`, 216 `{}` entries in the
+  `layers` table (8 attention layers of 11 tensors, 24 linear-attention layers of 14), and
+  `// 4 metadata key(s) skipped` (the three `general.base_model.0.*` keys, and
+  `general.license.link`, which sits under the value `general.license`).
 - **Deterministic.** Run `gen` on the same input as `qwen-b`, then
   `cmp build/verify-evidence/<id>/qwen.hpp build/verify-evidence/<id>/qwen-b.hpp`. Expect
   no output and exit 0.

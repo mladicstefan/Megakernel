@@ -70,6 +70,13 @@ struct Tensor {
     std::uint64_t                bytes;
 };
 
+// Whether a Layer field holds a tensor. A layer that lacks the field holds Tensor{}, and
+// gguf2hpp refuses a layer tensor with no dims, so n_dims 0 means absent (offset 0 cannot:
+// a real tensor can start there).
+constexpr bool present(const Tensor& t) {
+    return t.n_dims != 0;
+}
+
 // A metadata array: its elements stay in the file, count of them starting at byte pos.
 struct Array {
     ValueType     element_type;

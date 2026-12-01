@@ -173,11 +173,10 @@ struct KeyPath {
 };
 
 // nullopt unless every dot-separated segment is an identifier. An empty segment is not one, so
-// "a..b", "a." and "" are rejected too.
+// "a..b", "a." and "" are rejected too. emit() skips such a key.
 // shortcut: a segment that is a C++ keyword, a macro, or std or mk (names the header's own lines
-// use), a first segment "arch" (the alias emit() adds), and a key that is also the prefix of
-// another ("a.b" and "a.b.c"), pass; the generated header then fails to compile, which is loud.
-// Reject them here when a real model has such a key.
+// use), and a first segment "arch" (the alias emit() adds), pass; the generated header then
+// fails to compile, which is loud. Skip them here when a real model has such a key.
 std::optional<KeyPath> split_key(std::string_view key) {
     KeyPath path;
     for (;;) {
@@ -196,6 +195,38 @@ std::optional<KeyPath> split_key(std::string_view key) {
         path.ns += seg;
         key.remove_prefix(dot + 1);
     }
+}
+
+// The keys the header cannot name, by index: a part is not an identifier, the key repeats, or a
+// shorter key holds a value where this one needs a namespace ("general.license" and
+// "general.license.link": the shorter is kept). None depends on file order. Sorted, every key
+// under "a.b." follows "a.b" at once, as '.' sorts below every identifier character, so one
+// pass that remembers the last kept key finds them all.
+std::vector<bool> unnameable(const std::vector<KeyValue>& kvs) {
+    std::vector<bool>        skip(kvs.size());
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < kvs.size(); ++i) {
+        if (split_key(kvs[i].key)) {
+            order.push_back(i);
+        } else {
+            skip[i] = true;
+        }
+    }
+    std::ranges::sort(order, {}, [&](std::size_t i) { return kvs[i].key; });
+    const auto key = [&](std::size_t n) { return kvs[order[n]].key; };
+    std::string_view kept; // never empty once set: a key that splits has a first part
+    for (std::size_t n = 0; n < order.size(); ++n) {
+        const bool repeats = (n > 0 && key(n) == key(n - 1)) ||
+                             (n + 1 < order.size() && key(n) == key(n + 1));
+        const bool nested  = !kept.empty() && key(n).size() > kept.size() &&
+                            key(n).starts_with(kept) && key(n)[kept.size()] == '.';
+        if (repeats || nested) {
+            skip[order[n]] = true;
+        } else {
+            kept = key(n);
+        }
+    }
+    return skip;
 }
 
 // One line that names the key. Escaped: the key is untrusted and may hold a newline.
@@ -324,10 +355,9 @@ std::string field_name(std::string_view rest) {
     return name;
 }
 
-struct LayerField {
-    std::string      name; // in struct Layer
-    std::string_view rest; // as first seen in the file, to name a tensor that is missing
-};
+// The most Layer slots (layers x fields) a header gets. Qwen3.5-9B needs 640 (32 x 20); 65536
+// leaves 100x for deeper or wider real models and keeps a hostile file's header near 1 MB.
+constexpr std::size_t kMaxLayerSlots = std::size_t{1} << 16;
 
 // One tensor named "blk.<layer>.<rest>".
 struct LayerTensor {
@@ -338,9 +368,11 @@ struct LayerTensor {
 
 // struct Layer and the layers table, or "" for a model with no "blk.<n>." tensors. The table
 // is in numeric order; the tensor list is in file order, where "blk.10" comes before "blk.2".
-// Every layer must have every field, so a tensor that is missing fails here and not in a kernel.
+// Layer has every field any layer has, so a model with two kinds of layer gets one table; a
+// field a layer lacks is {}, an absent tensor (mk::present). Each architecture header decides
+// which fields its layers need.
 std::expected<std::string, std::string> layers(const Model& m, const std::string_view* arch) {
-    std::vector<LayerField>  fields;
+    std::vector<std::string> fields; // the names in struct Layer, in the order the file names them
     std::vector<LayerTensor> found;
     for (std::size_t i = 0; i < m.tensors.size(); ++i) {
         std::string_view rest = m.tensors[i].name;
@@ -357,13 +389,17 @@ std::expected<std::string, std::string> layers(const Model& m, const std::string
         }
         rest.remove_prefix(static_cast<std::size_t>(end - rest.data()) + 1);
 
+        if (m.tensors[i].n_dims == 0) {
+            return tensor_error(m.tensors[i].name, "a layer's tensor needs a dim: n_dims 0 marks "
+                                                   "an absent one");
+        }
         std::string name = field_name(rest);
         if (!is_identifier(name)) {
             return tensor_error(m.tensors[i].name, "its Layer field is not a C++ identifier");
         }
-        auto field = std::ranges::find(fields, name, &LayerField::name);
+        auto field = std::ranges::find(fields, name);
         if (field == fields.end()) {
-            field = fields.insert(fields.end(), LayerField{std::move(name), rest});
+            field = fields.insert(fields.end(), std::move(name));
         }
         found.push_back({layer, static_cast<std::size_t>(field - fields.begin()), i});
     }
@@ -371,32 +407,37 @@ std::expected<std::string, std::string> layers(const Model& m, const std::string
         return std::string{};
     }
 
-    // Sorted by layer, then field, a complete table reads (0,0) (0,1) ... with no gap and no
-    // repeat. The walk stops at the first slot that differs, so a huge index costs nothing.
+    // Sorted by layer, then field, the layers read 0, 1, 2 ... with no gap and no field twice.
+    // A new layer index is compared with the count so far, so a huge one fails at once and
+    // costs nothing.
     std::ranges::sort(found, {}, [](const LayerTensor& t) { return std::pair{t.layer, t.field}; });
-    const auto missing = [&](std::size_t slot) {
-        return tensor_error(std::format("blk.{}.{}",
-                                        slot / fields.size(),
-                                        fields[slot % fields.size()].rest),
-                            "missing: every layer needs it");
-    };
-    for (std::size_t slot = 0; slot < found.size(); ++slot) {
-        const LayerTensor& t = found[slot];
-        if (t.layer == slot / fields.size() && t.field == slot % fields.size()) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        const LayerTensor& t = found[i];
+        if (i > 0 && t.layer == found[i - 1].layer) {
+            if (t.field == found[i - 1].field) {
+                return tensor_error(m.tensors[t.tensor].name,
+                                    "another tensor of this layer has the same Layer field");
+            }
             continue;
         }
-        // Everything before this slot matched, so t is either the previous slot again or past
-        // this one.
-        if (slot > 0 && t.layer == found[slot - 1].layer && t.field == found[slot - 1].field) {
+        if (t.layer != count) {
             return tensor_error(m.tensors[t.tensor].name,
-                                "another tensor of this layer has the same Layer field");
+                                std::format("layer {} has no tensor, and this one is after it",
+                                            count));
         }
-        return missing(slot);
+        ++count;
     }
-    if (found.size() % fields.size() != 0) {
-        return missing(found.size()); // the last layer stops short
+
+    // The table is layers x fields, quadratic in the tensors of a file that gives each layer its
+    // own field. Divided, not multiplied: fields is never empty here.
+    if (count > kMaxLayerSlots / fields.size()) {
+        return std::unexpected(std::format("the layer table would be {} layers x {} fields, more "
+                                           "than {} slots",
+                                           count,
+                                           fields.size(),
+                                           kMaxLayerSlots));
     }
-    const std::size_t count = found.size() / fields.size();
 
     // The file's own layer count must agree, or a whole layer is missing from the end.
     if (arch) {
@@ -414,7 +455,7 @@ std::expected<std::string, std::string> layers(const Model& m, const std::string
     // std::array, and cannot copy a Layer that holds references into the host's tensors.
     std::string out = "\nstruct Layer { mk::Tensor ";
     for (std::size_t f = 0; f < fields.size(); ++f) {
-        out += std::format("{}{}", f == 0 ? "" : ", ", fields[f].name);
+        out += std::format("{}{}", f == 0 ? "" : ", ", fields[f]);
     }
     // The caveat is written into the header: that is where a kernel author looks the table up.
     out += std::format(
@@ -427,13 +468,15 @@ std::expected<std::string, std::string> layers(const Model& m, const std::string
         "// at each launch.\n"
         "inline constexpr Layer layers[{}] = {{\n",
         count);
-    for (std::size_t slot = 0; slot < found.size(); ++slot) {
-        const bool first = slot % fields.size() == 0;
-        const bool last  = slot % fields.size() == fields.size() - 1;
-        out += std::format("{}tensors[{}]{}",
-                           first ? "    {" : ", ",
-                           found[slot].tensor,
-                           last ? "},\n" : "");
+    // found is in (layer, field) order, so one cursor fills every slot.
+    auto next = found.begin();
+    for (std::uint64_t l = 0; l < count; ++l) {
+        for (std::size_t f = 0; f < fields.size(); ++f) {
+            const bool here = next != found.end() && next->layer == l && next->field == f;
+            out += std::format("{}{}", f == 0 ? "    {" : ", ",
+                               here ? std::format("tensors[{}]", (next++)->tensor) : "{}");
+        }
+        out += "},\n";
     }
     out += "};\n";
     return out;
@@ -467,12 +510,21 @@ std::expected<std::string, std::string> emit(const Model& m, std::string_view so
                                   m.hash);
 
     // One line per key, in file order. Each line reopens its namespace; nothing is grouped.
-    const std::string_view* arch = nullptr; // general.architecture, when it is a string
-    for (const KeyValue& kv : m.metadata) {
-        const auto path = split_key(kv.key);
-        if (!path) {
-            return key_error(kv.key, "every part between dots must be a C++ identifier");
+    // A key C++ cannot name (unnameable()) is skipped: no code could read it anyway, and every
+    // key the engine reads is spelled in C++, so a skipped one it needs fails that compile by
+    // name. Only a count reaches the header: a key's text is untrusted.
+    const std::vector<bool> skip    = unnameable(m.metadata);
+    const std::string_view* arch    = nullptr; // general.architecture, when it is a string
+    for (std::size_t i = 0; i < m.metadata.size(); ++i) {
+        const KeyValue& kv = m.metadata[i];
+        // Read even when skipped: the layer table checks <arch>.block_count in the file.
+        if (kv.key == "general.architecture") {
+            arch = std::get_if<std::string_view>(&kv.val);
         }
+        if (skip[i]) {
+            continue;
+        }
+        const auto path  = split_key(kv.key);
         const auto value = literal(kv);
         if (!value) {
             return std::unexpected(value.error());
@@ -485,18 +537,24 @@ std::expected<std::string, std::string> emit(const Model& m, std::string_view so
                                              *value);
         out += path->ns.empty() ? decl + "\n"
                                 : std::format("namespace {} {{ {} }}\n", path->ns, decl);
+    }
 
-        if (kv.key == "general.architecture") {
-            arch = std::get_if<std::string_view>(&kv.val);
-        }
+    if (const auto skipped = std::ranges::count(skip, true); skipped > 0) {
+        out += std::format("// {} metadata key(s) skipped: a part is not a C++ identifier, the "
+                           "key repeats, or a shorter key holds a value where it needs a "
+                           "namespace.\n",
+                           skipped);
     }
 
     // meta::arch is the architecture's own namespace ("qwen3"), so the engine need not name it.
     // Only when that namespace exists: an alias to an undeclared namespace does not compile.
     if (arch && is_identifier(*arch)) {
-        const std::string prefix = std::format("{}.", *arch);
-        if (std::ranges::any_of(m.metadata,
-                                [&](const KeyValue& kv) { return kv.key.starts_with(prefix); })) {
+        const std::string prefix   = std::format("{}.", *arch);
+        bool              declared = false;
+        for (std::size_t i = 0; i < m.metadata.size(); ++i) {
+            declared = declared || (!skip[i] && m.metadata[i].key.starts_with(prefix));
+        }
+        if (declared) {
             out += std::format("namespace arch = {};\n", *arch);
         }
     }
