@@ -1,0 +1,144 @@
+#include "megakernel/phases.hpp"
+#include "megakernel/schedule.hpp"
+
+#include <cstdint>
+
+#include <gtest/gtest.h>
+
+// The megakernel's declarations for Qwen3-0.6B and Qwen3-4B on the RTX 4070 Ti SUPER: what a
+// step holds and waits for, derived from them, and the proofs on its layer and on layers
+// changed to break one.
+namespace {
+using mk::fusion::Hazard;
+
+struct Layer {
+    mk::Tensor q;
+};
+// A qwen3 model's numbers. The declarations read no tensor.
+template <std::uint32_t Layers, std::uint32_t Embd, std::uint32_t Ff, std::uint32_t Heads>
+struct Qwen3Shape {
+    static constexpr std::uint32_t n_layer = Layers, n_embd = Embd, n_ff = Ff, n_head = Heads,
+                                   n_head_kv = 8, head_dim = 128, n_vocab = 151936,
+                                   context_length = 40960;
+    static constexpr float      norm_eps = 1e-6f, rope_base = 1e6f;
+    static constexpr mk::Tensor token_embd{}, output_norm{}, output{};
+    static constexpr Layer      layers[Layers]{};
+};
+using Gpu    = mk::Rtx4070TiSuper;
+using Qwen06 = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16>, Gpu>;
+using Qwen4B = mk::EngineConfig<Qwen3Shape<36, 2560, 9728, 32>, Gpu>;
+
+// The perf gate's numbers: ptxas gives the kernel 23,008 bytes of shared memory on the build's
+// grid, 2 blocks per SM, and a step waits at 170 barriers.
+static_assert(mk::fusion::shared_bytes(mk::StepOps<Qwen06>{}, mk::shape_of<Qwen06>) == 23008);
+static_assert(mk::fusion::barriers(mk::StepOps<Qwen06>{}) == 170);
+
+// Qwen3-0.6B's shared memory with blocks_per_sm blocks on each SM. More blocks give a KV head
+// more members, and the merge two more values per member.
+constexpr std::uint64_t qwen_shared_bytes(unsigned blocks_per_sm) {
+    return mk::fusion::shared_bytes(mk::StepOps<Qwen06>{},
+                                    {Gpu::sms * blocks_per_sm, mk::Grid<Qwen06>::warps_per_block});
+}
+
+TEST(SharedMemory, GrowsWithTheMembersOfAKvHead) {
+    // 2 blocks per SM is what ptxas gives; the others are what the hand count this derivation
+    // replaced gave.
+    EXPECT_EQ(qwen_shared_bytes(1), 22880u);
+    EXPECT_EQ(qwen_shared_bytes(2), 23008u);
+    EXPECT_EQ(qwen_shared_bytes(3), 23136u);
+    EXPECT_EQ(qwen_shared_bytes(4), 23280u);
+    EXPECT_EQ(qwen_shared_bytes(5), 23408u);
+}
+
+TEST(SharedMemory, UpToFourBlocksOfQwenFitAnSm) {
+    for (unsigned blocks = 1; blocks <= 4; ++blocks) {
+        EXPECT_TRUE(mk::fits_shared_memory(blocks, qwen_shared_bytes(blocks),
+                                           Gpu::shared_reserved_per_block, Gpu::shared_per_sm))
+            << blocks << " blocks";
+    }
+    EXPECT_FALSE(mk::fits_shared_memory(5, qwen_shared_bytes(5), Gpu::shared_reserved_per_block,
+                                        Gpu::shared_per_sm));
+}
+
+TEST(SharedMemory, Qwen4BIsPast48KBEvenAtOneBlockPerSm) {
+    // 32 query heads on 8 KV heads of 128 dimensions make 512 threads, and the feed-forward
+    // width is 9,728.
+    const std::uint64_t bytes =
+        mk::fusion::shared_bytes(mk::StepOps<Qwen4B>{}, {Gpu::sms, 512 / mk::warp_size});
+    EXPECT_EQ(bytes, 75712u);
+    EXPECT_FALSE(mk::fits_static_shared_memory(bytes));
+    EXPECT_TRUE(mk::fits_static_shared_memory(qwen_shared_bytes(2)));
+}
+
+TEST(DeviceMemory, CountsTheKvCacheOfEveryLayer) {
+    // K and V of 8 heads of 128 dimensions in BF16, for 28 layers: 114,688 bytes a position.
+    EXPECT_EQ(mk::fusion::state_bytes_per_position(mk::StepOps<Qwen06>{}), 114688u);
+    EXPECT_EQ(mk::fusion::state_bytes_per_position(mk::StepOps<Qwen4B>{}), 36u * 2 * 8 * 128 * 2);
+}
+
+TEST(Barriers, OneAfterEachPhaseOfEachLayerAndTwoMore) {
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06>{}), 170u);
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen4B>{}), 2u + 6 * 36);
+    // The embedding's and the logits'.
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06, mk::PhaseList<>>{}), 2u);
+}
+
+// The first fact a step whose layer is Phases breaks, as Valid finds it. Op 0 is the
+// embedding, the layer's phases follow, then the logits and the pick.
+template <class Phases>
+constexpr mk::fusion::Violation violation() {
+    return mk::fusion::first_violation<mk::fusion::Once<mk::StepOps<Qwen06, Phases>>>();
+}
+using mk::AttentionMergePhase;
+using mk::AttentionPartPhase;
+using mk::DownPhase;
+using mk::FfnPhase;
+using mk::OutputPhase;
+using mk::PhaseList;
+using mk::QkvPhase;
+
+TEST(Phases, TheLayerHoldsEveryProof) {
+    EXPECT_EQ(violation<mk::LayerPhases>().kind, Hazard::None);
+    // The generator cuts the layer where LayerPhases does, and no cut has fewer phases.
+    using Ops = mk::LayerOps<Qwen06>;
+    EXPECT_TRUE(mk::fusion::greedy_cut<Ops>() == mk::fusion::Flat<Ops>::values.written);
+    EXPECT_EQ(mk::fusion::min_phases<Ops>(), mk::LayerPhases::count);
+}
+
+TEST(Phases, AMergeBeforeItsPartsReadsPartialsNobodyWrote) {
+    using Swapped = PhaseList<QkvPhase, AttentionMergePhase, AttentionPartPhase, OutputPhase,
+                              FfnPhase, DownPhase>;
+    const mk::fusion::Violation v = violation<Swapped>();
+    EXPECT_EQ(v.kind, Hazard::Unread);
+    EXPECT_EQ(v.b, 2u);      // the merge
+    EXPECT_EQ(v.access, 0u); // its read of the partials
+}
+
+TEST(Phases, DownWithoutFfnReadsASwigluNobodyWrote) {
+    using NoFfn = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
+                            DownPhase>;
+    const mk::fusion::Violation v = violation<NoFfn>();
+    EXPECT_EQ(v.kind, Hazard::Unread);
+    EXPECT_EQ(v.b, 5u);
+    EXPECT_EQ(v.access, 0u);
+}
+
+TEST(Phases, ALayerThatNeverWritesItsOutputLeavesTheLogitsNothing) {
+    using NoDown = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
+                             FfnPhase>;
+    const mk::fusion::Violation v = violation<NoDown>();
+    EXPECT_EQ(v.kind, Hazard::Unread);
+    EXPECT_EQ(v.b, 6u);      // the logits
+    EXPECT_EQ(v.access, 0u); // their read of l_out
+    EXPECT_EQ(violation<PhaseList<>>().b, 1u);
+}
+
+// A barrier orders two phases that write one buffer, so the second overwrites in turn and no
+// block races; every phase fills xs. In one phase, other owners are the output hazard
+// (effects_test). The stream entering the layer, which no phase may write, is const in Step.
+TEST(Phases, TwoPhasesMayWriteOneBufferInTurn) {
+    using Twice = PhaseList<QkvPhase, QkvPhase, AttentionPartPhase, AttentionMergePhase,
+                            OutputPhase, FfnPhase, DownPhase>;
+    EXPECT_EQ(violation<Twice>().kind, Hazard::None);
+}
+} // namespace

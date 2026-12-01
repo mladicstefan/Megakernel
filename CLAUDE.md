@@ -36,10 +36,12 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
 - `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step, qwen3 only),
-  `schedule.hpp` (the row split, the phase list and every proof the kernel asserts, as
-  constexpr functions that need no model and no GPU), `effects.hpp` (ops' effects as types:
-  buffers with a scope, partitions, accesses; the hazard checker, the phase generator and its
-  DP minimum, which `megakernel.cu` asserts against its phase list).
+  `schedule.hpp` (the row split and the capacity proofs the kernel asserts, as constexpr
+  functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
+  and a size, partitions, accesses; the hazard checker, the phase generator and its DP
+  minimum; a launch's barriers, shared memory and state bytes, derived from the effects),
+  `phases.hpp` (the megakernel's buffers, its phases' effects and a decode step's schedule:
+  the one description of what each phase touches; `megakernel.cu` defines what each runs).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
   checked against), `compare.hpp`.
 - `src/decode/`: `greedy.hpp` (token IDs in, token IDs out), `positions.hpp` (the position
@@ -54,7 +56,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `tests/`: `gguf/reader_test.cpp` and `gguf/emitter_test.cpp` (one gtest binary,
   `reader_test`); `weights/checksum_test.cpp`, `base/numeric_test.cpp`,
   `reference/compare_test.cpp`, `decode/positions_test.cpp`,
-  `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`, `config/model_spec_test.cpp`
+  `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
+  `megakernel/phases_test.cpp`, `config/model_spec_test.cpp`
   and `config/gpu_catalogue_test.cpp` (one binary,
   `host_test`); `megakernel/neg/*.cpp` (schedules that must fail to compile, each with the
   message ctest's `effects.*` tests match);
