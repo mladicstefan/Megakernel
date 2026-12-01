@@ -319,6 +319,9 @@ Each phase follows the same loop:
 
 ## Later
 
+**Changed on 2026-12-01:** quantized formats, other models and other GPUs follow
+`docs/FUSION.md`, the design for a megakernel generated from typed ops, and its feature stack.
+
 - a tokenizer and sampling, for text in and text out (the token arrays are reachable
   through `mk::Array{..., pos}`)
 - the RTX 5070 (48 SMs) as a second `GpuSpec`
