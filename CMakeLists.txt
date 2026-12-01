@@ -259,7 +259,8 @@ add_executable(host_test tests/weights/checksum_test.cpp tests/base/numeric_test
   tests/reference/compare_test.cpp tests/decode/positions_test.cpp
   tests/megakernel/schedule_test.cpp tests/megakernel/effects_test.cpp
   tests/megakernel/phases_test.cpp
-  tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp)
+  tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp
+  tests/config/weight_format_test.cpp)
 target_include_directories(host_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(host_test PRIVATE GTest::gtest_main project_warnings)
 # config.hpp names a BuildGpu: model_spec_test derives configurations from test models.
@@ -290,6 +291,12 @@ add_test(NAME grid.names_the_limit_that_leaves_no_blocks_per_sm COMMAND ${CMAKE_
   -DMK_N_CTX=${MK_N_CTX} ${neg}/one_sm.cpp)
 set_tests_properties(grid.names_the_limit_that_leaves_no_blocks_per_sm PROPERTIES
   PASS_REGULAR_EXPRESSION "every KV head a block do not fit in the shared memory of one SM")
+# A tensor whose dtype has no format stops the build at the registry, which names the dtype in
+# its instantiation; the architecture's assertion then names the tensor.
+add_test(NAME formats.refuses_a_dtype_with_no_format COMMAND ${CMAKE_CXX_COMPILER} -std=c++20
+  -fsyntax-only -I${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tests/config/neg/unregistered_format.cpp)
+set_tests_properties(formats.refuses_a_dtype_with_no_format PROPERTIES PASS_REGULAR_EXPRESSION
+  "no weight format is registered for this GGUF dtype.*Q3_K.*attn_q.weight: no weight format")
 
 # The device side, on the model the engine is built for. Needs a GPU.
 if(MODEL_GGUF)

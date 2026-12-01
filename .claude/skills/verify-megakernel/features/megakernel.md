@@ -127,9 +127,9 @@ Preconditions:
     tokens. Its attention width, 1,024, is wider than `ff`: the output projection's vector
     is the longest one the shared buffer `xs` holds.
   - `512 1536 4 2 128 2 1024 align=8 pad8`: `engine` fails to build with `static
-    assertion failed with "general.alignment is not a multiple of the row kernel's
-    alignment"`. The row kernel loads 16-byte words, and every matrix starts 8 bytes past
-    a multiple of 16.
+    assertion failed with "general.alignment or a row's bytes is not a multiple of the
+    alignment a matrix's format reads its rows at"`. BF16's row kernel loads 16-byte words,
+    and every matrix starts 8 bytes past a multiple of 16.
 - **Capacity.** In a scratch copy (`git archive HEAD | tar -x -C $S/cap`), make one edit,
   then configure it for Qwen and build `engine`:
   - `sms = 1` in `Rtx4070TiSuper` (`src/config/gpu_catalogue.hpp`), configured with

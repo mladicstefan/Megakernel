@@ -82,7 +82,7 @@ weight reading at all. The row kernel is not what limits the layers: kernels tha
 16 or 32 bytes per lane all give 2.42 to 2.47 ms on the old grid.
 
 What is a type or a checked constant now: the configuration (`MegakernelConfig`: model,
-KV format, context, GPU, grid, row kernel), the model (`ModelSpec`: `Qwen3`, read from
+KV format, context, GPU, grid), the format of each matrix (`WeightFormat`: `BF16`), the model (`ModelSpec`: `Qwen3`, read from
 `model.hpp`), the phases of a layer (`LayerPhases`, checked by
 `well_ordered`), and the row schedule (`rows_of`, checked by `partitions`).
 `engine --tokens <tokens.txt>` decodes through it. On 2026-11-27 a watchdog test
