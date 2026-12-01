@@ -115,7 +115,8 @@ Preconditions:
   per tensor ending `0 differ`, and exit 0. Evidence: `dequant.txt`. The K-quant formats
   the same way, on `/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf`: Q4_K
   `token_embd.weight blk.0.ffn_gate.weight blk.3.attn_q.weight blk.31.ffn_up.weight`; Q5_K
-  `blk.0.attn_qkv.weight blk.13.ssm_out.weight blk.30.attn_qkv.weight`.
+  `blk.0.attn_qkv.weight blk.13.ssm_out.weight blk.30.attn_qkv.weight`; Q6_K
+  `output.weight blk.0.ffn_down.weight blk.3.attn_v.weight blk.31.ffn_down.weight`.
 - **A Q8_0 model.** In a run of its own, `RUN_ID=<id3> $V engine
   models/Qwen3-0.6B-Q8_0.gguf`, then build `forward` and `megakernel_test` in
   `$S3/engine-build` as above. Expect `No test fixtures name header hash 0x9ad7d8fbb057aacf`
@@ -148,7 +149,8 @@ Preconditions:
   the dump, rerun `cmake`.
 - A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`), layer
   by layer: layers whose matrices' dtypes differ are of different kinds, and the pass reads
-  each layer through its own. BF16, Q8_0, Q4_K and Q5_K are the formats, listed in `src/config/formats.hpp`. A model with a matrix in
+  each layer through its own. BF16, Q8_0, Q4_K, Q5_K and Q6_K are the formats, listed in
+  `src/config/formats.hpp`. A model with a matrix in
   another dtype, or whose norm weights are not F32, fails a `static_assert`, and every
   message names its tensor. A matrix in another dtype stops at `no weight format is
   registered for this GGUF dtype` (the dtype is in the instantiation the compiler prints),

@@ -17,7 +17,8 @@ struct NoBlock {
 };
 static_assert(!WeightFormat<NoBlock>);
 
-// The registry: BF16, Q8_0, Q4_K and Q5_K are registered by their headers, Q3_K by nobody.
+// The registry: BF16, Q8_0, Q4_K, Q5_K and Q6_K are registered by their headers, Q3_K by
+// nobody.
 static_assert(HasFormat<DType::BF16>);
 static_assert(std::is_same_v<FormatOf<DType::BF16>, BF16>);
 static_assert(HasFormat<DType::Q8_0>);
@@ -26,6 +27,8 @@ static_assert(HasFormat<DType::Q4_K>);
 static_assert(std::is_same_v<FormatOf<DType::Q4_K>, Q4_K>);
 static_assert(HasFormat<DType::Q5_K>);
 static_assert(std::is_same_v<FormatOf<DType::Q5_K>, Q5_K>);
+static_assert(HasFormat<DType::Q6_K>);
+static_assert(std::is_same_v<FormatOf<DType::Q6_K>, Q6_K>);
 static_assert(!HasFormat<DType::Q3_K>);
 static_assert(std::is_same_v<FormatOf<DType::Q3_K>, NoFormat<DType::Q3_K>>);
 static_assert(!WeightFormat<FormatOf<DType::Q3_K>>);
@@ -252,6 +255,82 @@ TEST(Q5_KFormat, AWeightsQuantHasAFifthBitInItsOwnPlane) {
     EXPECT_EQ(Q5_K::weight(row, 129), 506.5f); // 0.5 * 33 * 31 - 0.25 * 20: the largest q
     EXPECT_EQ(Q5_K::weight(row, 255), 614.5f); // 0.5 * 63 * 20 - 0.25 * 62: high bit 7
     EXPECT_EQ(Q5_K::weight(row, 256), -2960.0f); // -2 * 63 * 23 - 62: the next block's first
+}
+
+// Qwen3.5-9B's ffn_down.weight in Q6_K: 4,096 rows of 12,288 weights, 48 blocks of 210 bytes.
+TEST(Matrix, AQ6_KMatrixIsRowsOf210ByteBlocks) {
+    using Down = Matrix<Q6_K, 4096, 12288>;
+    EXPECT_TRUE(Down::whole_blocks());
+    EXPECT_EQ(Down::row_blocks, 48u);
+    EXPECT_EQ(Down::row_bytes, 10080u);
+    EXPECT_TRUE(Down::holds(tensor(DType::Q6_K, 12288, 4096, 41287680)));
+    EXPECT_FALSE(Down::holds(tensor(DType::Q6_K, 12288, 4096, 41287679)));
+    EXPECT_FALSE(Down::holds(tensor(DType::Q5_K, 12288, 4096, 41287680)));
+    EXPECT_FALSE((Matrix<Q6_K, 2, 384>::whole_blocks())); // a block and a half
+    // A 210-byte block is not a multiple of 4 bytes, so Q6_K reads nothing wider than its half:
+    // rows of one block each start on 2 bytes and are aligned in a file that aligns on 2.
+    using OneBlock = Matrix<Q6_K, 3, 256>;
+    EXPECT_TRUE(rows_aligned<OneBlock>(32));
+    EXPECT_TRUE(rows_aligned<OneBlock>(2));
+    EXPECT_FALSE(rows_aligned<OneBlock>(1));
+}
+
+// A Q6_K block as its definition gives it: a half d, and the signed scale of each group of 16.
+struct Q6BlockSpec {
+    std::uint16_t d;
+    float         d_value; // a power of two, so every expected product is exact
+    int           sc[16];
+};
+// Block 0: scales of both signs, the extremes among them. Block 1: a negative d, reversed.
+constexpr Q6BlockSpec q6_blocks[2] = {
+    {0x3800, 0.5f, {1, -2, 3, -4, 127, -128, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14}},
+    {0xc000, -2.0f, {-14, 13, -12, 11, -10, 9, -8, 7, -6, 5, -128, 127, -4, 3, -2, 1}},
+};
+
+// Weight j of a Q6_K block is d * scale * (q - 32) for its group j / 16 and 6-bit q. The quants
+// are packed as ggml's quantize_row_q6_K_ref packs them: in each 128 weights, byte l of 64 holds
+// the low 4 bits of weights l (low nibble) and l + 64 (high), and byte l of 32 holds the high 2
+// bits of weights l, l + 32, l + 64 and l + 96, from the lowest bits up.
+TEST(Q6_KFormat, AWeightIsItsGroupsScaleTimesItsSixBitQuantLess32) {
+    Q6_K::Block row[2]{};
+    for (unsigned b = 0; b < 2; ++b) {
+        row[b].d = q6_blocks[b].d;
+        for (unsigned g = 0; g < 16; ++g) {
+            row[b].scales[g] = static_cast<std::int8_t>(q6_blocks[b].sc[g]);
+        }
+        for (unsigned half = 0; half < 2; ++half) {
+            std::uint8_t* ql = row[b].ql + half * 64;
+            std::uint8_t* qh = row[b].qh + half * 32;
+            for (unsigned l = 0; l < 32; ++l) {
+                unsigned q[4]; // weights l, l + 32, l + 64 and l + 96 of this half
+                for (unsigned k = 0; k < 4; ++k) {
+                    q[k] = k_quant(b, half * 128 + l + 32 * k, 64);
+                }
+                ql[l]      = static_cast<std::uint8_t>((q[0] & 0xFu) | (q[2] & 0xFu) << 4);
+                ql[l + 32] = static_cast<std::uint8_t>((q[1] & 0xFu) | (q[3] & 0xFu) << 4);
+                qh[l] = static_cast<std::uint8_t>(q[0] >> 4 | q[1] >> 4 << 2 | q[2] >> 4 << 4 |
+                                                  q[3] >> 4 << 6);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 512; ++i) {
+        const Q6BlockSpec& s = q6_blocks[i / 256];
+        const unsigned     j = i % 256;
+        const int          q = static_cast<int>(k_quant(i / 256, j, 64)) - 32;
+        EXPECT_EQ(Q6_K::weight(row, i), s.d_value * static_cast<float>(s.sc[j / 16] * q))
+            << "weight " << i;
+    }
+    // By hand, as d * scale * (q - 32).
+    EXPECT_EQ(Q6_K::weight(row, 0), -16.0f);   // 0.5 * 1 * -32: the smallest q
+    EXPECT_EQ(Q6_K::weight(row, 15), -6.0f);   // 0.5 * 1 * -12: a group's last
+    EXPECT_EQ(Q6_K::weight(row, 16), -23.0f);  // 0.5 * -2 * 23: the next group's first
+    EXPECT_EQ(Q6_K::weight(row, 79), 1079.5f); // 0.5 * 127 * 17: a high nibble
+    EXPECT_EQ(Q6_K::weight(row, 80), 704.0f);  // 0.5 * -128 * -11
+    EXPECT_EQ(Q6_K::weight(row, 127), 24.0f);  // 0.5 * -6 * -8: high bits 6-7 of byte 31
+    EXPECT_EQ(Q6_K::weight(row, 128), 94.5f);  // 0.5 * 7 * 27: the second half's first
+    EXPECT_EQ(Q6_K::weight(row, 255), 84.0f);  // 0.5 * -14 * -12: a block's last
+    EXPECT_EQ(Q6_K::weight(row, 256), 644.0f); // -2 * -14 * 23: the next block's first
+    EXPECT_EQ(Q6_K::weight(row, 511), 42.0f);  // -2 * 1 * -21
 }
 
 // A layer table of one kind of matrix, as model.hpp's.

@@ -6,3 +6,4 @@
 #include "config/format_q8_0.hpp"
 #include "config/format_q4_k.hpp"
 #include "config/format_q5_k.hpp"
+#include "config/format_q6_k.hpp"
