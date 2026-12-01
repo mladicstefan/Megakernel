@@ -1,86 +1,21 @@
 #pragma once
 #include "config/build.hpp"
+#include "reference/trace.hpp"
 #include "weights/weights.hpp"
 
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
-#include <string_view>
 #include <variant>
 
 // The reference forward pass: one decode step of Qwen3 as a sequence of plain kernels, one
 // per op, with FP32 arithmetic over the BF16 weights. It is the correctness oracle for the
-// megakernel, so it keeps every intermediate and favours clarity over speed. nvcc compiles
-// this header: C++20 only.
+// megakernel, so it keeps every intermediate (its Trace) and favours clarity over speed. nvcc
+// compiles this header: C++20 only.
 namespace mk {
-// Every intermediate of one layer of one step. The fields carry the names of the tensors
-// that tools/reference dumps from llama.cpp, so the two can be compared name by name.
-template <ModelSpec M>
-struct LayerTrace {
-    float attn_norm[M::n_embd];
-    float Qcur[M::n_head * M::head_dim];
-    float Kcur[M::n_head_kv * M::head_dim];
-    float Vcur[M::n_head_kv * M::head_dim];
-    float Qcur_normed[M::n_head * M::head_dim];
-    float Kcur_normed[M::n_head_kv * M::head_dim];
-    float Qcur_rope[M::n_head * M::head_dim];
-    float Kcur_rope[M::n_head_kv * M::head_dim];
-    float kqv_out[M::n_head * M::head_dim]; // attention, before the output projection
-    float attn_out[M::n_embd];
-    float ffn_inp[M::n_embd];
-    float ffn_norm[M::n_embd];
-    float ffn_gate[M::n_ff];
-    float ffn_up[M::n_ff];
-    float ffn_swiglu[M::n_ff];
-    float ffn_out[M::n_embd];
-    float l_out[M::n_embd];
-};
-
-// The working memory of one decode step. Each kernel reads some fields and writes one.
-template <ModelSpec M>
-struct Trace {
-    float         embd[M::n_embd];
-    LayerTrace<M> layers[M::n_layer];
-    float         result_norm[M::n_embd];
-    float         result_output[M::n_vocab]; // the logits
-};
-
-// Calls f(layer, name, values) for every tensor of a trace but the logits, in the order a
-// step computes them. layer is -1 for a tensor that belongs to no layer. The names are the
-// file names of a tools/reference dump.
-template <class TraceT, class F>
-void for_each_tensor(TraceT& t, F&& f) {
-    f(-1, std::string_view{"embd"}, std::span{t.embd});
-    for (std::size_t l = 0; l < std::size(t.layers); ++l) {
-        auto&      a     = t.layers[l];
-        const auto layer = [&](std::string_view name, auto values) {
-            f(static_cast<int>(l), name, values);
-        };
-        layer("attn_norm", std::span{a.attn_norm});
-        layer("Qcur", std::span{a.Qcur});
-        layer("Kcur", std::span{a.Kcur});
-        layer("Vcur", std::span{a.Vcur});
-        layer("Qcur_normed", std::span{a.Qcur_normed});
-        layer("Kcur_normed", std::span{a.Kcur_normed});
-        layer("Qcur_rope", std::span{a.Qcur_rope});
-        layer("Kcur_rope", std::span{a.Kcur_rope});
-        layer("kqv_out", std::span{a.kqv_out});
-        layer("attn_out", std::span{a.attn_out});
-        layer("ffn_inp", std::span{a.ffn_inp});
-        layer("ffn_norm", std::span{a.ffn_norm});
-        layer("ffn_gate", std::span{a.ffn_gate});
-        layer("ffn_up", std::span{a.ffn_up});
-        layer("ffn_swiglu", std::span{a.ffn_swiglu});
-        layer("ffn_out", std::span{a.ffn_out});
-        layer("l_out", std::span{a.l_out});
-    }
-    f(-1, std::string_view{"result_norm"}, std::span{t.result_norm});
-}
-
 // A token id that is inside model M's vocabulary.
 template <ModelSpec M>
 struct Token {

@@ -45,7 +45,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/arch/`: one header per architecture, named for its `general.architecture`, which
   defines the model type, every member read from `model.hpp`, and names it `ArchModel`:
   `qwen3.hpp` (`Qwen3`, whose kind of layer is `Qwen3::Block<dtypes>`, each layer's from its
-  own tensors, which names `LayerPhases` and its seven matrices).
+  own tensors, which names `LayerPhases`, its seven matrices and its trace's tensors; and a
+  layer's `LayerOffsets`, `offsets_of` and `LayerTrace`, the union of every kind's).
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
 - `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step, qwen3 only),
@@ -62,7 +63,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,
   and merge dominance; the kernel includes none of it).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
-  checked against), `compare.hpp`.
+  checked against), `trace.hpp` (a step's `Trace`, and `for_each_tensor`, which names each
+  layer's tensors by its kind), `compare.hpp`.
 - `src/decode/`: `greedy.hpp` (token IDs in, token IDs out), `positions.hpp` (the position
   count, and `default_generate`, the apps' default for `--generate`).
 - `apps/engine/main.cpp`: the engine. `apps/gguf2hpp/main.cpp`: the `gguf2hpp` CLI.
@@ -77,7 +79,7 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `tools/reference/`: the llama.cpp harness that makes the dumps (its own CMake project).
 - `tests/`: `gguf/reader_test.cpp` and `gguf/emitter_test.cpp` (one gtest binary,
   `reader_test`); `weights/checksum_test.cpp`, `base/numeric_test.cpp`,
-  `reference/compare_test.cpp`, `decode/positions_test.cpp`,
+  `reference/compare_test.cpp`, `reference/trace_test.cpp`, `decode/positions_test.cpp`,
   `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
   `megakernel/phases_test.cpp`, `megakernel/cost_test.cpp`, `config/model_spec_test.cpp`,
   `config/gpu_catalogue_test.cpp` and `config/weight_format_test.cpp` (one binary,

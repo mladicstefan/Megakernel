@@ -266,7 +266,7 @@ gtest_discover_tests(smoke_test)
 # count, the megakernel's schedule, effect proofs and phase declarations, and the model
 # concept. No GPU and no model.
 add_executable(host_test tests/weights/checksum_test.cpp tests/base/numeric_test.cpp
-  tests/reference/compare_test.cpp tests/decode/positions_test.cpp
+  tests/reference/compare_test.cpp tests/reference/trace_test.cpp tests/decode/positions_test.cpp
   tests/megakernel/schedule_test.cpp tests/megakernel/effects_test.cpp
   tests/megakernel/phases_test.cpp tests/megakernel/cost_test.cpp
   tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp

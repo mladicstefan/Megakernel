@@ -258,7 +258,7 @@ G and H rows come before any qwen35 code; Q rows are qwen35 only. The smallest f
 | # | Feature | Changes | Proves | Bar | Without the GPU? |
 |---|---|---|---|---|---|
 | G1 | **Done.** A kind names its phases and matrices. `BlockMatrices` asks only for a tuple of handles; `KindProven` names a matrix by its type, not its tensor | `phases.hpp`, `megakernel.cu`, `model_spec.hpp`, `qwen3.hpp` | a second kind is a type | SASS identical for 3 builds; `host_test` | yes |
-| G2 | Offsets and trace from the architecture | `megakernel.cu`, `forward.{hpp,cu}`, `qwen3.hpp`, `apps/forward` | a kind has its own tensors and trace | SASS identical | yes |
+| G2 | **Done.** Offsets and trace from the architecture; `Trace` and `for_each_tensor` moved to `reference/trace.hpp` for a host test of a two-kind trace | `megakernel.cu`, `forward.{hpp,cu}`, `qwen3.hpp`, `apps/forward` | a kind has its own tensors and trace | SASS identical | yes |
 | G3 | State per kind, fixed or per position | `effects.hpp`, `schedule.hpp`, `megakernel.cu`, `forward.cu` | slots and bytes for a fake two-kind model | SASS identical; `host_test` | yes |
 | G4 | Dynamic shared memory | `megakernel.cu`, `schedule.hpp` | a fake model over 48 KB compiles; one over 101,376 B fails | SASS identical; compile-fail test | yes; its first launch is Q3's |
 | H1 | `LlamaCpuConfig` quantizes the vector to Q8_K and Q8_0 | `forward.cu` | the 0.6B Q4_K_M and Q8_0 files, op by op, against llama.cpp | `kPerOpTolerance` | no: the reference runs on the GPU |
