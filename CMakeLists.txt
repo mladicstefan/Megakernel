@@ -283,6 +283,13 @@ add_test(NAME effects.refuses_a_read_before_any_write COMMAND ${CMAKE_CXX_COMPIL
   -fsyntax-only -I${CMAKE_SOURCE_DIR}/src ${neg}/read_before_write.cpp)
 set_tests_properties(effects.refuses_a_read_before_any_write PROPERTIES PASS_REGULAR_EXPRESSION
   "ill-ordered schedule: op OpB reads buffer Buf")
+# The megakernel's grid refuses a model and GPU that no blocks per SM can run, naming the limit.
+# config.hpp names a BuildGpu, as for host_test.
+add_test(NAME grid.names_the_limit_that_leaves_no_blocks_per_sm COMMAND ${CMAKE_CXX_COMPILER}
+  -std=c++20 -fsyntax-only -I${CMAKE_SOURCE_DIR}/src -I${GEN_DIR} -DMK_GPU=${MK_GPU_TYPE}
+  -DMK_N_CTX=${MK_N_CTX} ${neg}/one_sm.cpp)
+set_tests_properties(grid.names_the_limit_that_leaves_no_blocks_per_sm PROPERTIES
+  PASS_REGULAR_EXPRESSION "every KV head a block do not fit in the shared memory of one SM")
 
 # The device side, on the model the engine is built for. Needs a GPU.
 if(MODEL_GGUF)

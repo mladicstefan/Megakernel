@@ -25,9 +25,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/config/`: `config.hpp` (the configuration types every kernel is a template over,
   `EngineConfig<Model, Gpu>`), `build.hpp` (`BuildModel` and `BuildConfig`, what this build
   names; only a build with a decoder has them), `model_spec.hpp` (`ModelSpec`, what a
-  decoder needs from a model), `gpu_catalogue.hpp` (GPUs as types: who each is, what it holds, the
-  driver's per-SM limits, the megakernel's measured blocks per SM; the rule that matches a
-  driver's name to one),
+  decoder needs from a model), `gpu_catalogue.hpp` (GPUs as types, facts only: who each is,
+  what it holds, the driver's per-SM limits; the rule that matches a driver's name to one),
   `gpu.hpp` (`BuildGpu`, the one this build is for), `kv_format.hpp` (KV cache formats as types),
   `row_kernel.hpp` (row kernels as types), `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
@@ -37,12 +36,13 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
 - `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step, qwen3 only),
-  `schedule.hpp` (the row split and the capacity proofs the kernel asserts, as constexpr
-  functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
+  `schedule.hpp` (the row split, the capacity proofs the kernel asserts and the range of
+  blocks per SM a GPU type allows, as constexpr functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
   minimum; a launch's barriers, shared memory and state bytes, derived from the effects),
   `phases.hpp` (the megakernel's buffers, its phases' effects and a decode step's schedule:
-  the one description of what each phase touches; `megakernel.cu` defines what each runs).
+  the one description of what each phase touches; `megakernel.cu` defines what each runs;
+  and `Grid`, the configuration's preferred blocks per SM moved into the range that fits).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
   checked against), `compare.hpp`.
 - `src/decode/`: `greedy.hpp` (token IDs in, token IDs out), `positions.hpp` (the position
@@ -60,8 +60,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
   `megakernel/phases_test.cpp`, `config/model_spec_test.cpp`
   and `config/gpu_catalogue_test.cpp` (one binary,
-  `host_test`); `megakernel/neg/*.cpp` (schedules that must fail to compile, each with the
-  message ctest's `effects.*` tests match);
+  `host_test`); `megakernel/neg/*.cpp` (schedules and grids that must fail to compile, each
+  with the message ctest's `effects.*` and `grid.*` tests match);
   `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);
   `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
   a model with a forward pass and a GPU); `smoke_test.cpp`.
@@ -89,9 +89,11 @@ cmake -S . -B build && cmake --build build -j && ctest --test-dir build
   configure `gpu_probe` asks the CUDA runtime for device 0 (under `CUDA_VISIBLE_DEVICES`) and
   writes `build/generated/build_gpu.hpp`. A card that has a type in
   `src/config/gpu_catalogue.hpp` gets it (its numbers are `static_assert`ed against the
-  driver's); any other Nvidia card gets a generated `DetectedGpu` with an unmeasured
-  `blocks_per_sm`. Every GPU type carries the driver's per-SM limits (`threads_per_sm`,
-  `max_blocks_per_sm`, `max_dynamic_shared_bytes`), which `DetectedGpu` takes from the driver.
+  driver's); any other Nvidia card gets a generated `DetectedGpu`. Every GPU type carries the
+  driver's per-SM limits (`threads_per_sm`, `max_blocks_per_sm`, `max_dynamic_shared_bytes`),
+  which `DetectedGpu` takes from the driver, and no tuning value: the megakernel derives the
+  range of blocks per SM from them and the model, and `EngineConfig::preferred_blocks_per_sm`
+  picks within it.
   `-DMK_GPU=detected` forces the generated type. `-DMK_GPU=<type>` names a catalogue type for
   a GPU that is not here (`Rtx5070` compiles but has never run). The build compiles CUDA for
   the selected GPU's architecture alone, and ignores `CMAKE_CUDA_ARCHITECTURES`. No device is a configure error that names `-DMK_GPU=<type>`.

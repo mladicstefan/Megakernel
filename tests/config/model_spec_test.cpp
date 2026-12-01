@@ -77,12 +77,19 @@ struct GridParts {
 struct SpinLimit {
     static constexpr unsigned barrier_spin_limit = 1u << 20;
 };
-struct Complete : DecoderParts, ReferenceThreads, GridParts, SpinLimit {};
-struct NoReferenceThreads : DecoderParts, GridParts, SpinLimit {};
-struct NoSpinLimit : DecoderParts, ReferenceThreads, GridParts {};
+struct PreferredBlocksPerSm {
+    static constexpr unsigned preferred_blocks_per_sm = 2;
+};
+struct Complete : DecoderParts, ReferenceThreads, GridParts, SpinLimit, PreferredBlocksPerSm {};
+struct NoReferenceThreads : DecoderParts, GridParts, SpinLimit, PreferredBlocksPerSm {};
+struct NoSpinLimit : DecoderParts, ReferenceThreads, GridParts, PreferredBlocksPerSm {};
+// The GPU type has no blocks per SM to fall back on: the configuration names its preference.
+struct NoPreferredBlocksPerSm : DecoderParts, ReferenceThreads, GridParts, SpinLimit {};
 static_assert(mk::MegakernelConfig<Complete>);
 static_assert(!mk::DecoderConfig<NoReferenceThreads>);
 static_assert(mk::DecoderConfig<NoSpinLimit> && !mk::MegakernelConfig<NoSpinLimit>);
+static_assert(mk::DecoderConfig<NoPreferredBlocksPerSm> &&
+              !mk::MegakernelConfig<NoPreferredBlocksPerSm>);
 
 struct NoThreads {
     static constexpr unsigned blocks_per_sm = 4;

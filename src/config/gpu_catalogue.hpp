@@ -4,9 +4,11 @@
 #include <string_view>
 
 // The GPUs a build can be compiled for, one hand-written type each, and the rule that finds
-// which of them the driver's name for a card is. Apart from gpu.hpp so that the configure-time
-// probe (apps/gpu_probe) can include it without a BuildGpu. nvcc compiles this header: C++20
-// only.
+// which of them the driver's name for a card is. A GPU type holds the card's facts only: how
+// many blocks the megakernel runs on an SM is the build's choice (EngineConfig), within the
+// range the megakernel derives (Grid in megakernel/phases.hpp). Apart from gpu.hpp so that the
+// configure-time probe (apps/gpu_probe) can include it without a BuildGpu. nvcc compiles this
+// header: C++20 only.
 namespace mk {
 // Who a GPU is.
 template <class G>
@@ -46,11 +48,6 @@ struct Rtx4070TiSuper {
     static constexpr unsigned      threads_per_sm            = 1536;
     static constexpr unsigned      max_blocks_per_sm         = 24;
     static constexpr unsigned      max_dynamic_shared_bytes  = 101376;
-    // The megakernel's blocks per SM. Measured over 141 positions: 2.27 ms per step with 2
-    // blocks per SM, 2.29 with 1, 2.30 with 3, 2.43 with 4. More than 4 do not fit on an SM.
-    // shortcut: measured with Qwen3-0.6B's 256 threads a block, which the model derives;
-    // measure again for a model whose n_head / n_head_kv * head_dim differs.
-    static constexpr unsigned blocks_per_sm = 2;
 };
 static_assert(GpuSpec<Rtx4070TiSuper>);
 
@@ -71,8 +68,6 @@ struct Rtx5070 {
     static constexpr unsigned max_blocks_per_sm = 24;
     // Unmeasured: the guide's 99 KB per block, as above.
     static constexpr unsigned max_dynamic_shared_bytes = 101376;
-    // Unmeasured: the RTX 4070 Ti SUPER's.
-    static constexpr unsigned blocks_per_sm = 2;
 };
 static_assert(GpuSpec<Rtx5070>);
 

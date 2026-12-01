@@ -1,6 +1,7 @@
 #include "megakernel/schedule.hpp"
 
 #include <cstdint>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -131,6 +132,74 @@ TEST(SharedMemory, TheDriversReservePerBlockCounts) {
     // 4 * (24,576 + 1,024) is exactly 102,400.
     EXPECT_TRUE(mk::fits_shared_memory(4, 24576, kReserved, kSharedPerSm));
     EXPECT_FALSE(mk::fits_shared_memory(4, 24577, kReserved, kSharedPerSm));
+}
+
+// The RTX 4070 Ti SUPER, and the same card with another SM count.
+using Ti = mk::Rtx4070TiSuper;
+template <unsigned Sms>
+struct TiWithSms : mk::Rtx4070TiSuper {
+    static constexpr unsigned sms = Sms;
+};
+// A block's shared memory that is the same on every grid.
+template <std::uint64_t Bytes>
+constexpr std::uint64_t flat(unsigned) {
+    return Bytes;
+}
+// A range as one value to compare.
+constexpr std::tuple<unsigned, unsigned, mk::Limit> range_of(mk::BlocksPerSm r) {
+    return {r.lowest, r.highest, r.binds};
+}
+using mk::blocks_per_sm_range;
+using mk::Limit;
+
+TEST(BlocksPerSm, EachLimitCanEndTheRange) {
+    // 24 one-warp blocks are the most an SM keeps, whatever their size.
+    EXPECT_EQ(range_of(blocks_per_sm_range<Ti>(32, kKvHeads, kVocab, flat<1024>)),
+              std::tuple(1u, 24u, Limit::BlocksPerSm));
+    // A second block of 1,024 threads is past the SM's 1,536.
+    EXPECT_EQ(range_of(blocks_per_sm_range<Ti>(1024, kKvHeads, kVocab, flat<1024>)),
+              std::tuple(1u, 1u, Limit::ThreadsPerSm));
+    // 2 * (50,000 + 1,024) bytes fit the SM's 102,400; 3 blocks do not.
+    EXPECT_EQ(range_of(blocks_per_sm_range<Ti>(kThreads, kKvHeads, kVocab, flat<50000>)),
+              std::tuple(1u, 2u, Limit::SharedPerSm));
+    // 66 SMs * 2 blocks * 8 warps * 4,000,000 rows is below 2^32; 3 blocks are past it.
+    EXPECT_EQ(range_of(blocks_per_sm_range<Ti>(kThreads, kKvHeads, 4000000, flat<1024>)),
+              std::tuple(1u, 2u, Limit::Split32Bits));
+}
+
+TEST(BlocksPerSm, ACardWithFewerSmsThanKvHeadsStartsHigher) {
+    // 8 KV heads take a block each: 1 per SM on 8 SMs, 2 on 4 to 7, 3 on 3.
+    EXPECT_EQ(blocks_per_sm_range<TiWithSms<8>>(kThreads, kKvHeads, kVocab, flat<1024>).lowest,
+              1u);
+    EXPECT_EQ(blocks_per_sm_range<TiWithSms<7>>(kThreads, kKvHeads, kVocab, flat<1024>).lowest,
+              2u);
+    EXPECT_EQ(blocks_per_sm_range<TiWithSms<4>>(kThreads, kKvHeads, kVocab, flat<1024>).lowest,
+              2u);
+    EXPECT_EQ(blocks_per_sm_range<TiWithSms<3>>(kThreads, kKvHeads, kVocab, flat<1024>).lowest,
+              3u);
+}
+
+TEST(BlocksPerSm, AnEmptyRangeNamesTheLimitThatEmptiesIt) {
+    // One SM needs 8 blocks for 8 KV heads, and 7 blocks of 256 threads are past its 1,536.
+    const mk::BlocksPerSm threads =
+        blocks_per_sm_range<TiWithSms<1>>(kThreads, kKvHeads, kVocab, flat<1024>);
+    EXPECT_TRUE(threads.empty());
+    EXPECT_EQ(range_of(threads), std::tuple(8u, 6u, Limit::ThreadsPerSm));
+    // Two SMs need 4 blocks each, and 3 blocks of 40,000 bytes are past an SM's shared memory.
+    const mk::BlocksPerSm shared =
+        blocks_per_sm_range<TiWithSms<2>>(kThreads, kKvHeads, kVocab, flat<40000>);
+    EXPECT_TRUE(shared.empty());
+    EXPECT_EQ(range_of(shared), std::tuple(4u, 2u, Limit::SharedPerSm));
+    EXPECT_FALSE(blocks_per_sm_range<Ti>(kThreads, kKvHeads, kVocab, flat<40000>).empty());
+}
+
+TEST(BlocksPerSm, ThePreferenceIsMovedIntoTheRange) {
+    constexpr mk::BlocksPerSm range{2, 4, Limit::SharedPerSm};
+    EXPECT_EQ(range.clamp(1), 2u);
+    EXPECT_EQ(range.clamp(3), 3u);
+    EXPECT_EQ(range.clamp(9), 4u);
+    // An empty range, which Grid refuses, gives its lowest end.
+    EXPECT_EQ((mk::BlocksPerSm{8, 6, Limit::ThreadsPerSm}).clamp(2), 8u);
 }
 
 // Qwen3-0.6B's weights, its BF16 KV cache, and the RTX 4070 Ti SUPER's device memory.
