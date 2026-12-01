@@ -337,38 +337,6 @@ if(MODEL_GGUF)
   gtest_discover_tests(formats_device_test)
 endif()
 
-# The megakernel against the reference pass, phase by phase. Needs the model and a GPU, and no
-# stored value: every model with a decoder gets these.
-if(TARGET forward)
-  # shortcut: Qwen's token IDs for the planets prompt, so a vocabulary must hold 32876 IDs;
-  # give each tokenizer its own prompt when a decoder's model has a smaller one.
-  set(planets_tokens ${CMAKE_SOURCE_DIR}/tests/data/prompts/planets/tokens.txt)
-  # A count whose positions wrap in size_t is refused, and one past SIZE_MAX does not parse.
-  add_test(NAME engine.refuses_a_count_that_wraps
-    COMMAND engine --tokens ${planets_tokens} --generate 18446744073709551613)
-  set_tests_properties(engine.refuses_a_count_that_wraps PROPERTIES PASS_REGULAR_EXPRESSION
-    "positions are more than the [0-9]+ this build's KV cache holds")
-  add_test(NAME engine.refuses_a_count_past_size_max
-    COMMAND engine --tokens ${planets_tokens} --generate 99999999999999999999999)
-  set_tests_properties(engine.refuses_a_count_past_size_max PROPERTIES PASS_REGULAR_EXPRESSION
-    "^usage: engine")
-  add_test(NAME megakernel.each_phase_matches_reference
-    COMMAND forward --megakernel --check ${planets_tokens})
-  # Enough positions for an attention warp to sum more than one: with the default grid, any
-  # count above 128.
-  add_test(NAME megakernel.matches_reference_at_333_positions
-    COMMAND forward --megakernel --check --generate 320 ${planets_tokens})
-  # 10,000 megakernel steps. A hang fails at the timeout instead of blocking the suite.
-  add_executable(megakernel_test tests/megakernel/watchdog_test.cpp)
-  target_link_libraries(megakernel_test PRIVATE forward_pass gguf_header GTest::gtest_main
-    project_warnings)
-  # The test moves the barrier count on the device with cudaMemcpy.
-  target_include_directories(megakernel_test SYSTEM PRIVATE
-    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_compile_definitions(megakernel_test PRIVATE MODEL_GGUF="${MODEL_GGUF}")
-  gtest_discover_tests(megakernel_test PROPERTIES TIMEOUT 120)
-endif()
-
 # What one model file is expected to produce: a fixture set, tests/data/models/<name>/, whose
 # header_hash.txt names the file by the header hash model.hpp carries and every run checks.
 # The tests that read stored values exist only for a model that has one.
@@ -398,6 +366,47 @@ if(TARGET forward)
   endif()
 endif()
 
+# The megakernel against the reference pass, phase by phase. Needs the model and a GPU, and no
+# stored value: every model with a decoder gets these.
+if(TARGET forward)
+  # Token IDs belong to a model's tokenizer, and this build has none. A fixture set holds
+  # llama.cpp's IDs for the planets prompt; any other model decodes 14 of its own normal
+  # tokens, which the reader picks from the file.
+  if(fixtures)
+    set(prompt_tokens ${fixtures}/planets/tokens.txt)
+  else()
+    execute_process(COMMAND ${arch_probe} --tokens ${MODEL_GGUF}
+      OUTPUT_VARIABLE model_tokens COMMAND_ERROR_IS_FATAL ANY)
+    set(prompt_tokens ${GEN_DIR}/model_tokens.txt)
+    file(WRITE ${prompt_tokens} "${model_tokens}\n")
+    message(STATUS "Tests decode the model's own token IDs: ${prompt_tokens}")
+  endif()
+  # A count whose positions wrap in size_t is refused, and one past SIZE_MAX does not parse.
+  add_test(NAME engine.refuses_a_count_that_wraps
+    COMMAND engine --tokens ${prompt_tokens} --generate 18446744073709551613)
+  set_tests_properties(engine.refuses_a_count_that_wraps PROPERTIES PASS_REGULAR_EXPRESSION
+    "positions are more than the [0-9]+ this build's KV cache holds")
+  add_test(NAME engine.refuses_a_count_past_size_max
+    COMMAND engine --tokens ${prompt_tokens} --generate 99999999999999999999999)
+  set_tests_properties(engine.refuses_a_count_past_size_max PROPERTIES PASS_REGULAR_EXPRESSION
+    "^usage: engine")
+  add_test(NAME megakernel.each_phase_matches_reference
+    COMMAND forward --megakernel --check ${prompt_tokens})
+  # Enough positions for an attention warp to sum more than one: with the default grid, any
+  # count above 128.
+  add_test(NAME megakernel.matches_reference_at_333_positions
+    COMMAND forward --megakernel --check --generate 320 ${prompt_tokens})
+  # 10,000 megakernel steps. A hang fails at the timeout instead of blocking the suite.
+  add_executable(megakernel_test tests/megakernel/watchdog_test.cpp)
+  target_link_libraries(megakernel_test PRIVATE forward_pass gguf_header GTest::gtest_main
+    project_warnings)
+  # The test moves the barrier count on the device with cudaMemcpy.
+  target_include_directories(megakernel_test SYSTEM PRIVATE
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_compile_definitions(megakernel_test PRIVATE MODEL_GGUF="${MODEL_GGUF}")
+  gtest_discover_tests(megakernel_test PROPERTIES TIMEOUT 120)
+endif()
+
 if(fixtures)
   message(STATUS "Test fixtures for this model: ${fixtures}")
   # The engine prints the header hash it was built for and stops at the device check. A
@@ -412,7 +421,7 @@ if(fixtures)
   list(SUBLIST greedy 0 8 greedy)
   list(JOIN greedy ", " greedy)
   add_test(NAME engine.generates_the_reference_tokens
-    COMMAND engine --tokens ${planets_tokens} --generate 8)
+    COMMAND engine --tokens ${prompt_tokens} --generate 8)
   set_tests_properties(engine.generates_the_reference_tokens PROPERTIES
     PASS_REGULAR_EXPRESSION "generated: \\[${greedy}\\]" FIXTURES_REQUIRED model_fixtures)
 
@@ -429,9 +438,9 @@ if(fixtures)
   set(REFERENCE_DUMP ${cache_home}/megakernel/reference/${llama_tag}/${fixtures_name}/planets)
   if(EXISTS ${REFERENCE_DUMP}/manifest.json)
     add_test(NAME forward.each_op_matches_llama
-      COMMAND forward --compare ${REFERENCE_DUMP} --per-op ${planets_tokens})
+      COMMAND forward --compare ${REFERENCE_DUMP} --per-op ${prompt_tokens})
     add_test(NAME forward.exact_stays_close_to_llama
-      COMMAND forward --compare ${REFERENCE_DUMP} ${planets_tokens})
+      COMMAND forward --compare ${REFERENCE_DUMP} ${prompt_tokens})
     set_tests_properties(forward.each_op_matches_llama forward.exact_stays_close_to_llama
       PROPERTIES FIXTURES_REQUIRED model_fixtures)
   else()
@@ -451,6 +460,16 @@ add_test(NAME gguf_architecture.prints_the_header_hash
   COMMAND gguf_architecture --header-hash ${TOY_GGUF})
 set_tests_properties(gguf_architecture.prints_the_header_hash PROPERTIES
   PASS_REGULAR_EXPRESSION "^0x2a6d1ca21af41e12\n?$")
+# With --tokens it prints the prompt a model with no fixture set decodes: 14 IDs spread over
+# vocab.gguf's normal tokens, 1 to 18 (make_test_gguf.py), none past token_embd.weight's rows.
+add_test(NAME gguf_architecture.prints_normal_tokens_inside_the_vocabulary
+  COMMAND gguf_architecture --tokens ${CMAKE_SOURCE_DIR}/tests/data/vocab.gguf)
+set_tests_properties(gguf_architecture.prints_normal_tokens_inside_the_vocabulary PROPERTIES
+  PASS_REGULAR_EXPRESSION "^\\[1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17\\]\n?$")
+add_test(NAME gguf_architecture.refuses_tokens_without_a_vocabulary
+  COMMAND gguf_architecture --tokens ${TOY_GGUF})
+set_tests_properties(gguf_architecture.refuses_tokens_without_a_vocabulary PROPERTIES
+  PASS_REGULAR_EXPRESSION "no matrix token_embd.weight, so no vocabulary")
 
 # A GPU named with MK_GPU is not asked about; a name it does not know, or no device, is one
 # message that names -DMK_GPU=<type> and lists the catalogue.

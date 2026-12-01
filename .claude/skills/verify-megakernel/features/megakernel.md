@@ -8,8 +8,8 @@ difference per tensor and exits 1 when a limit is exceeded.
 
 ## Sub-features
 
-- `mega-greedy`: for `tests/data/prompts/planets/tokens.txt`, the `generated:` line
-  equals `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/greedy.txt`.
+- `mega-greedy`: for `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/tokens.txt`, the
+  `generated:` line equals `greedy.txt` next to it.
 - `mega-engine`: `engine [model.gguf] --tokens <tokens.txt> [--generate <n>]` prints the
   first three lines of the engine, then `generated:` and `decode:`. It skips the checksum
   proof. A build for a model without a forward pass (toy) exits 1 with `this build cannot
@@ -44,7 +44,7 @@ difference per tensor and exits 1 when a limit is exceeded.
 ## How to get to it (user POV)
 
 - Configure with `-DMODEL_GGUF=$PWD/models/Qwen_Qwen3-0.6B-bf16.gguf`, build, and run
-  `<dir>/forward --megakernel tests/data/prompts/planets/tokens.txt`.
+  `<dir>/forward --megakernel tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/tokens.txt`.
 - `--generate <n>` sets how many tokens to generate. `--check` adds the comparison.
 - ctest runs the engine as `engine.generates_the_reference_tokens`, and the comparison as `megakernel.each_phase_matches_reference` (45 positions)
   and `megakernel.matches_reference_at_333_positions`, and the watchdog as
@@ -57,13 +57,13 @@ Preconditions:
 
 - Doctor passes, the Qwen model is present, and a CUDA GPU is visible to `nvidia-smi`.
 - `S=${TMPDIR:-/tmp}/megakernel-verify/<id>`, `EV=build/verify-evidence/<id>`,
-  `P=tests/data/prompts/planets`, `G=tests/data/models/Qwen_Qwen3-0.6B-bf16/planets` and
+  `G=tests/data/models/Qwen_Qwen3-0.6B-bf16/planets` and
   `F=$S/engine-build/forward`.
 - Build as in [forward-pass.md](./forward-pass.md): `RUN_ID=<id> $V engine
   models/Qwen_Qwen3-0.6B-bf16.gguf`, then `cmake --build $S/engine-build -j --target
   forward`.
 
-- **Engine.** Run `RUN_ID=<id> $V run-engine decode --tokens $P/tokens.txt`. Expect
+- **Engine.** Run `RUN_ID=<id> $V run-engine decode --tokens $G/tokens.txt`. Expect
   `exit=0`, a `generated:` line equal to `$G/greedy.txt`, and a `decode:` line. Run it with
   `--tokens /nonexistent.txt`, with a file holding `[1, 999999]`, with `--generate 5000`
   and with `--generate 18446744073709551613`: each exits 1 with `cannot open`, `the ID at
@@ -73,10 +73,10 @@ Preconditions:
   99999999999999999999999` (past SIZE_MAX) and `--generate ''` print the usage line and
   exit 2. ctest runs the first two as `engine.refuses_a_count_that_wraps` and
   `engine.refuses_a_count_past_size_max`.
-- **Greedy.** Run `$F --megakernel $P/tokens.txt > $EV/mega.stdout; echo exit=$?`. Expect
+- **Greedy.** Run `$F --megakernel $G/tokens.txt > $EV/mega.stdout; echo exit=$?`. Expect
   `exit=0`, and `diff <(sed -n 's/^generated: //p' $EV/mega.stdout) $G/greedy.txt` to
   print nothing.
-- **Check.** Run `$F --megakernel --check $P/tokens.txt > $EV/mega-check.stdout; echo
+- **Check.** Run `$F --megakernel --check $G/tokens.txt > $EV/mega-check.stdout; echo
   exit=$?`. Expect `exit=0`, nine table rows, `the megakernel's token is the reference's
   at 45 of 45 positions`, and `result: within tolerance`. `embd` is exactly 0, `kqv_out`
   is the largest at about 4e-4, and every other row is below 6e-6.
@@ -84,12 +84,12 @@ Preconditions:
   25 s). Expect `600 of 600 positions` and `within tolerance`, with `kqv_out` near 1.3e-3.
   Up to 128 positions every attention warp sums at most one position, so only a longer
   run exercises the sum over several.
-- **Speed.** Run `$F --megakernel --generate 128 $P/tokens.txt` three times and keep the
+- **Speed.** Run `$F --megakernel --generate 128 $G/tokens.txt` three times and keep the
   `decode:` lines. Measured on the RTX 4070 Ti SUPER on 2026-11-26: 2.30 to 2.31 ms per
   step, 433 to 436 tokens/s. With `--generate 1024`: 2.40 to 2.41 ms, 414 to 416
   tokens/s. With `--generate 4000`: 2.69 ms, 372 tokens/s.
 - **Sanitizers.** For each of `memcheck`, `racecheck` and `synccheck`, run
-  `compute-sanitizer --tool <tool> $F --megakernel --generate 3 $P/tokens.txt >
+  `compute-sanitizer --tool <tool> $F --megakernel --generate 3 $G/tokens.txt >
   $EV/mega-<tool>.log 2>&1`. Expect `generated: [25, 362, 8]` and `0 errors` or `0
   hazards`. `racecheck` takes about 4 minutes; the others take seconds.
 - **Other shapes.** Give each model its own `RUN_ID`. Run `RUN_ID=<id> $V craft qwen3 m
@@ -151,8 +151,9 @@ Preconditions:
   1536 4 2 128 5 1024 '*@2=Q8_0' 'ffn_down@3=Q8_0'`: layers 0, 1 and 4 in BF16, layer 2 in
   Q8_0, layer 3 with `ffn_down` alone in Q8_0, so 3 kinds in 4 runs. Build it as in "Other
   shapes", with `megakernel_test`, and run `$F --megakernel --check --generate 700
-  $S/craft/mixed.gguf.tokens.txt` and `ctest --test-dir $S/engine-build -R Watchdog` (the
-  `megakernel.*` tests read the planets prompt, outside this vocabulary). Expect `within
+  $S/craft/mixed.gguf.tokens.txt` and `ctest --test-dir $S/engine-build -R
+  'Watchdog|^megakernel\.'` (with no fixture set, the `megakernel.*` tests decode
+  `$S/engine-build/generated/model_tokens.txt`, 14 IDs inside this vocabulary). Expect `within
   tolerance` at every position, the same tokens from `run-engine decode` as from the
   reference pass, and the watchdog passing. Measured on
   2026-12-01, compile only: no warning; ptxas gives the megakernel 86 registers, no spill,

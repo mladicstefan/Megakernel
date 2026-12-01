@@ -6,16 +6,22 @@ with a `manifest.json`. The script builds llama.cpp at a pinned tag on first use
 every file against the checksums committed in the model's fixture set,
 `tests/data/models/<model>/<prompt-id>/` (`<model>` is the GGUF's name without `.gguf`), and
 checks that the dump's greedy chain equals `llama-simple`'s output. Phases C and E compare
-their tensors with these files.
+their tensors with these files. The prompt's text, `tests/data/prompts/<prompt-id>/prompt.txt`,
+is every model's; its token IDs, `tokens.txt` in the fixture set, are the model's. The nodes
+`ref-dump` records are its architecture's, from the list `tools/reference/dump.cpp` has for it.
 
 ## Sub-features
 
 - `ref-build`: `tools/reference/build.sh` clones llama.cpp `b12200` into
   `~/.cache/megakernel/llama.cpp-b12200`, builds `ref-dump`, `llama-simple` and
-  `llama-tokenize` (CPU only), and prints their paths. A second run prints
-  `ninja: no work to do.` and the same four paths.
-- `ref-tokens`: `llama-tokenize` on `prompt.txt` gives exactly `tokens.txt` (14 IDs, no
-  BOS, no chat template).
+  `llama-tokenize` (CPU only) in `build-ref-<12 hex digits>`, one directory per checkout
+  (a worktree's first run builds llama.cpp again), and prints their paths. A second run
+  prints `ninja: no work to do.` and the same four paths.
+- `ref-tokens`: `llama-tokenize` on `prompt.txt` gives exactly the fixture set's
+  `tokens.txt` (14 IDs, no BOS, no chat template).
+- `ref-arch`: `ref-dump` refuses a file whose architecture has no list, by name, before
+  llama.cpp loads it: `error: <file>: ref-dump has no node names for architecture 'toy' (it
+  has qwen3)`, exit 1.
 - `ref-dump`: 6737 tensors: 479 per prompt position (17 per layer × 28, plus `embd`,
   `result_norm` and `result_output`) for positions 0 to 13, and `result_output` alone for
   the 31 generated positions 14 to 44. All values are finite, and every file size matches
@@ -34,7 +40,8 @@ their tensors with these files.
   `manifest.json`.
 - `MODEL=<file>` overrides the GGUF. The default is `models/Qwen_Qwen3-0.6B-bf16.gguf`
   in the main checkout, so it works from a worktree too.
-- `run.sh <prompt-id> --update` rewrites `tokens.txt`, `manifest.json` and `greedy.txt`.
+- `run.sh <prompt-id> --update` rewrites the set's `tokens.txt`, `manifest.json` and
+  `greedy.txt`.
   To add a prompt, create `tests/data/prompts/<id>/prompt.txt` and run with `--update`.
   For a model with no fixture set, `--update` creates it; the build then finds it once its
   `header_hash.txt` holds what `gguf_architecture --header-hash <gguf>` prints (`run.sh`
@@ -65,6 +72,9 @@ Preconditions:
     `[25, 362, 8, 43562`
   - `greedy: match greedy.txt (32 tokens), same text: : A) Mercury, Venus, Earth, ...`
   - `dump dir: ... (70M)`
+- **Unknown architecture.** Run `<ref-dump> tests/data/toy.gguf
+  tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/tokens.txt $E/refused`, with `<ref-dump>`
+  the path `build.sh` prints. Expect `exit=1` and the `ref-arch` line.
 - **Rerun is identical.** Copy
   `~/.cache/megakernel/reference/b12200/Qwen_Qwen3-0.6B-bf16/planets/manifest.json` to
   `$E/manifest.1.json`, run `run.sh` again, and `cmp` the new manifest with it. Expect no
@@ -89,6 +99,12 @@ Preconditions:
   is unnamed in llama.cpp; the dump calls it `attn_out`. `ref-dump` exits non-zero if a
   step captures more or fewer than 479 tensors, which catches a renamed node after a tag
   bump.
+- An architecture's entry in `dump.cpp` picks each layer's list, since a hybrid model's
+  layers are of several kinds (qwen35's `attn_output` is the delta rule's output in one kind
+  and `wo`'s product in the other). Adding an architecture is one entry and its lists.
+- `ref-dump` takes contiguous nodes only and exits on any other. A list names a whole
+  tensor, never a view: qwen35's `q_conv`, `k_conv` and `v_conv` are views of
+  `conv_output_silu`, so its list would name that, and the comparison slice it.
 - The dump doesn't depend on the thread count: 1, 4, 8 and 16 threads gave identical files.
   `threads` in the manifest is still 8, so a thread change shows up as a manifest
   difference.

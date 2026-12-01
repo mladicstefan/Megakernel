@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Dumps llama.cpp's per-layer tensors for one committed prompt and checks them against the fixtures.
 # usage: run.sh [prompt-id] [--update]   (prompt-id defaults to planets; --update rewrites the fixtures)
+# The prompt's text is every model's; its token IDs, like the dump, are this model's.
 # MODEL overrides the GGUF path. Exit 0 only when every check passes.
 set -euo pipefail
 
@@ -34,18 +35,18 @@ fail=0
 # 1. The committed token IDs are what llama.cpp's tokenizer gives for the prompt (no BOS, no template).
 tokenize() { "$(path llama-tokenize)" -m "$model" -p "$1" --ids --log-disable 2>/dev/null; }
 tokens=$(tokenize "$prompt")
-if [[ -n $update ]]; then printf '%s\n' "$tokens" > "$prompts/tokens.txt"; fi
-if [[ $tokens == "$(cat "$prompts/tokens.txt")" ]]; then
+if [[ -n $update ]]; then printf '%s\n' "$tokens" > "$fixtures/tokens.txt"; fi
+if [[ $tokens == "$(cat "$fixtures/tokens.txt")" ]]; then
   echo "tokens: match tokens.txt ($tokens)"
 else
-  echo "tokens: MISMATCH: llama-tokenize gives $tokens, tokens.txt has $(cat "$prompts/tokens.txt")"; fail=1
+  echo "tokens: MISMATCH: llama-tokenize gives $tokens, tokens.txt has $(cat "$fixtures/tokens.txt")"; fail=1
 fi
 
 # 2. The dump, written next to its final place and renamed in, so a crash leaves no half dump.
 rm -rf "$out.tmp"
 mkdir -p "$out.tmp"
 start=$(date +%s%N)
-"$(path ref-dump)" "$model" "$prompts/tokens.txt" "$out.tmp" --threads $THREADS --generate $GENERATE \
+"$(path ref-dump)" "$model" "$fixtures/tokens.txt" "$out.tmp" --threads $THREADS --generate $GENERATE \
   > "$out.tmp/ref-dump.stdout" 2> "$out.tmp/ref-dump.stderr" || { cat "$out.tmp/ref-dump.stderr" >&2; exit 1; }
 echo "dump: $(( ($(date +%s%N) - start) / 1000000 )) ms, $(grep '^tensors:' "$out.tmp/ref-dump.stdout")"
 python3 -I "$here/check.py" "$out.tmp" "$fixtures/manifest.json" $update || fail=1

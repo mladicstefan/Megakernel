@@ -3,6 +3,7 @@
 // usage: ref-dump <model.gguf> <tokens.txt> <out-dir> [--threads N] [--generate N]
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 
 #include <bit>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,13 +23,15 @@ static_assert(std::endian::native == std::endian::little, "the .bin files are li
 namespace {
 
 // What to dump: (llama.cpp node name without "-<layer>", op, name in the dump). Names repeat
-// in the graph (three nodes are called "Qcur-L"), so the op picks the node.
+// in the graph (three nodes are called "Qcur-L"), so the op picks the node. A node llama.cpp
+// leaves unnamed is matched by the weight it multiplies instead, blk.<layer>.<weight>.weight.
 struct Want {
     const char * base;
     ggml_op op;
     const char * dump;
+    const char * weight = nullptr;
 };
-constexpr Want layer_wants[] = {
+constexpr Want qwen3_layer[] = {
     {"attn_norm", GGML_OP_MUL, "attn_norm"},
     {"Qcur", GGML_OP_RESHAPE, "Qcur"},  // before q_norm
     {"Kcur", GGML_OP_RESHAPE, "Kcur"},
@@ -37,7 +41,7 @@ constexpr Want layer_wants[] = {
     {"Qcur", GGML_OP_ROPE, "Qcur_rope"},
     {"Kcur", GGML_OP_ROPE, "Kcur_rope"},
     {"kqv_out", GGML_OP_RESHAPE, "kqv_out"},  // attention, before wo
-    {"", GGML_OP_MUL_MAT, "attn_out"},  // after wo; unnamed in llama.cpp, matched by its weight
+    {"", GGML_OP_MUL_MAT, "attn_out", "attn_output"},  // after wo
     {"ffn_inp", GGML_OP_ADD, "ffn_inp"},
     {"ffn_norm", GGML_OP_MUL, "ffn_norm"},
     {"ffn_gate", GGML_OP_MUL_MAT, "ffn_gate"},
@@ -46,7 +50,17 @@ constexpr Want layer_wants[] = {
     {"ffn_out", GGML_OP_MUL_MAT, "ffn_out"},
     {"l_out", GGML_OP_ADD, "l_out"},
 };
-constexpr const Want & attn_out_want = layer_wants[9];
+// The names are the architecture's graph's, and a hybrid model's layers are of more than one
+// kind, so an architecture picks each layer's list. Only contiguous nodes are dumped: a list
+// names a whole tensor, never a view of one (qwen35's q_conv is a view of conv_output_silu).
+struct Architecture {
+    const char * name;
+    std::span<const Want> (*layer)(const llama_model * model, int il);
+};
+constexpr Architecture architectures[] = {
+    {"qwen3", [](const llama_model *, int) { return std::span<const Want>{qwen3_layer}; }},
+};
+// llama.cpp's shared graph code names these for every architecture.
 constexpr Want global_wants[] = {
     {"embd", GGML_OP_GET_ROWS, "embd"},
     {"result_norm", GGML_OP_MUL, "result_norm"},
@@ -62,7 +76,7 @@ struct Entry {
 
 struct State {
     std::filesystem::path out;
-    int n_layer = 0;
+    std::vector<std::span<const Want>> layers;  // what to dump in each layer
     int pos = 0;
     bool dump_layers = true;  // false: only result_output, for generated positions
     int captured = 0;
@@ -74,14 +88,17 @@ struct State {
 // Returns the dump entry for a node, or nullptr. Sets *layer (-1 for the global ones).
 const Want * match(const ggml_tensor * t, const State & s, int * layer) {
     const std::string name = t->name;
-    if (t->op == GGML_OP_MUL_MAT && t->src[0] != nullptr) {
-        int il = -1;
-        char expect[64];
-        if (std::sscanf(t->src[0]->name, "blk.%d.", &il) == 1 && il >= 0 && il < s.n_layer &&
-            std::snprintf(expect, sizeof expect, "blk.%d.attn_output.weight", il) > 0 &&
-            std::strcmp(t->src[0]->name, expect) == 0) {
-            *layer = il;
-            return s.dump_layers ? &attn_out_want : nullptr;
+    const auto n_layer = static_cast<int>(s.layers.size());
+    int il = -1;
+    if (t->op == GGML_OP_MUL_MAT && t->src[0] != nullptr && std::sscanf(t->src[0]->name, "blk.%d.", &il) == 1 &&
+        il >= 0 && il < n_layer) {
+        for (const Want & w : s.layers[static_cast<size_t>(il)]) {
+            char expect[GGML_MAX_NAME];
+            if (w.weight != nullptr && std::snprintf(expect, sizeof expect, "blk.%d.%s.weight", il, w.weight) > 0 &&
+                std::strcmp(t->src[0]->name, expect) == 0) {
+                *layer = il;
+                return s.dump_layers ? &w : nullptr;
+            }
         }
     }
     for (const Want & w : global_wants) {
@@ -94,12 +111,12 @@ const Want * match(const ggml_tensor * t, const State & s, int * layer) {
     const auto dash = name.rfind('-');
     if (dash == std::string::npos || dash + 1 == name.size()) return nullptr;
     char * end = nullptr;
-    const long il = std::strtol(name.c_str() + dash + 1, &end, 10);
-    if (*end != '\0' || il < 0 || il >= s.n_layer) return nullptr;
+    const long l = std::strtol(name.c_str() + dash + 1, &end, 10);
+    if (*end != '\0' || l < 0 || l >= n_layer) return nullptr;
     const std::string base = name.substr(0, dash);
-    for (const Want & w : layer_wants) {
-        if (t->op == w.op && base == w.base) {
-            *layer = static_cast<int>(il);
+    for (const Want & w : s.layers[static_cast<size_t>(l)]) {
+        if (w.weight == nullptr && t->op == w.op && base == w.base) {
+            *layer = static_cast<int>(l);
             return &w;
         }
     }
@@ -181,6 +198,27 @@ void print_ids(std::FILE * f, const std::vector<llama_token> & ids) {
     for (size_t i = 0; i < ids.size(); ++i) std::fprintf(f, "%s%d", i ? ", " : "", ids[i]);
 }
 
+// The file's architecture, read before llama.cpp loads it; nullptr, said by name, when this
+// dumper has no list for it.
+const Architecture * architecture_of(const char * path) {
+    gguf_context * g = gguf_init_from_file(path, {.no_alloc = true, .ctx = nullptr});
+    if (g == nullptr) {
+        std::fprintf(stderr, "error: %s is not a GGUF file\n", path);
+        return nullptr;
+    }
+    const int64_t k = gguf_find_key(g, "general.architecture");
+    const std::string name = k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING ? gguf_get_val_str(g, k) : "";
+    gguf_free(g);
+    std::string known;
+    for (const Architecture & a : architectures) {
+        if (name == a.name) return &a;
+        known += known.empty() ? a.name : std::string(", ") + a.name;
+    }
+    std::fprintf(stderr, "error: %s: ref-dump has no node names for architecture '%s' (it has %s)\n", path,
+                 name.c_str(), known.c_str());
+    return nullptr;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -206,13 +244,15 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    const Architecture * arch = architecture_of(argv[1]);
+    if (arch == nullptr) return 1;
     State s;
     s.out = argv[3];
     llama_backend_init();
     llama_model * model = llama_model_load_from_file(argv[1], llama_model_default_params());
     if (model == nullptr) return 1;
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    s.n_layer = llama_model_n_layer(model);
+    for (int il = 0; il < llama_model_n_layer(model); ++il) s.layers.push_back(arch->layer(model, il));
     const int n_vocab = llama_vocab_n_tokens(vocab);
     for (llama_token t : prompt) {
         if (t >= n_vocab) {
@@ -238,7 +278,8 @@ int main(int argc, char ** argv) {
     llama_context * ctx = llama_init_from_model(model, cp);
     if (ctx == nullptr) return 1;
 
-    const int per_step = s.n_layer * static_cast<int>(std::size(layer_wants)) + static_cast<int>(std::size(global_wants));
+    int per_step = static_cast<int>(std::size(global_wants));
+    for (const auto & wants : s.layers) per_step += static_cast<int>(wants.size());
     std::vector<llama_token> argmaxes, generated;
     llama_token tok = prompt[0];
     for (int pos = 0; pos < n_steps; ++pos) {

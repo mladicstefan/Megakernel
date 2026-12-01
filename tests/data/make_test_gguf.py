@@ -4,6 +4,7 @@ import numpy as np
 from gguf import GGUFWriter
 
 OUT = Path(__file__).parent / "test.gguf"
+VOCAB = Path(__file__).parent / "vocab.gguf"
 
 
 def main() -> None:
@@ -28,6 +29,20 @@ def main() -> None:
     writer.close()
 
     print(f"wrote {OUT} ({OUT.stat().st_size} bytes)")
+    vocab()
+
+
+# A vocabulary for gguf_architecture --tokens: 20 rows of token_embd.weight, and 24 token types
+# whose normal ones inside the vocabulary are IDs 1 to 18 (0 is a control token, 19 unused).
+def vocab() -> None:
+    writer = GGUFWriter(VOCAB, "vocab")
+    writer.add_token_types([3] + [1] * 18 + [5] + [1] * 4)
+    writer.add_tensor("token_embd.weight", np.zeros((20, 2), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    print(f"wrote {VOCAB} ({VOCAB.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
