@@ -104,7 +104,7 @@ runs of `forward --megakernel --generate 128`.
 | 6a | **Done.** No bare number in a kernel: each has one owner. The warp size, the full-warp mask and the static shared memory limit are in `platform.hpp`, the reference pass's block size and the barrier's spin limit are members of `EngineConfig` behind their concepts, the checksum kernel's launch is a type, `RowDot8`'s step and alignment derive from the warp size, and the context cap is the CMake option `MK_N_CTX`. The gate's numbers and the SASS are unchanged. | the hardware and tuning axes |
 | 7 | The megakernel gets its own library and its own sequence state. The engine no longer links the reference pass. The rounding flag becomes the reference pass's policy. | P3, P7 |
 | 8 | Q/K norm and the RoPE pairing become the architecture's policies. Tied output weights fall back to the embedding. `gguf2hpp` skips a key it cannot name (**done**: only a count of skipped keys reaches the header). | a second architecture |
-| 9 | Test fixtures are keyed by the model. | a second model's tests |
+| 9 | **Done.** Test fixtures are keyed by the model. A set in `tests/data/models/<name>/` names its file by the header hash `model.hpp` carries; the configure reads the configured file's hash with `gguf_architecture --header-hash` and registers the tests that read stored values only when a set names it. `fixtures.belong_to_the_model` checks the engine was built for that hash before any of them runs. A second qwen3 file gets every other test. | a second model's tests |
 
 Then the first real uses, each a feature of its own: a Llama model with its llama.cpp
 dump, and the RTX 5070 measured on the card.

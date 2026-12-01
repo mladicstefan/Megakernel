@@ -130,7 +130,8 @@ run-engine) # run-engine <name> [args]: run the engine that `engine` built; reco
     true
     ;;
 gate) # gate: the megakernel's size on sm_89 and its speed, for the engine that `engine` built
-    eb=$SCRATCH/engine-build g=$SCRATCH/gate cuda=$(dirname "$NVCC") P=$REPO/tests/data/reference/planets
+    eb=$SCRATCH/engine-build g=$SCRATCH/gate cuda=$(dirname "$NVCC") P=$REPO/tests/data/prompts/planets
+    Q=$REPO/tests/data/models/Qwen_Qwen3-0.6B-bf16/planets # the gate is the Qwen model's
     obj=$eb/CMakeFiles/forward_pass.dir/src/megakernel/megakernel.cu.o
     [[ -f $obj ]] || { echo "FAIL no $obj: run engine with the Qwen model first"; exit 1; }
     cmake --build "$eb" -j --target forward >"$EVIDENCE/gate.build.log" 2>&1
@@ -151,7 +152,7 @@ gate) # gate: the megakernel's size on sm_89 and its speed, for the engine that 
         out=$EVIDENCE/gate.run$i.stdout
         "$eb/forward" --megakernel --generate 128 "$P/tokens.txt" >"$out" 2>&1 || { echo "FAIL run $i exited $?: $out"; exit 1; }
         # A fast step that decodes the wrong tokens is no measurement.
-        grep -qF "generated: $(tr -d ']\n' <"$P/greedy.txt")," "$out" || { echo "FAIL run $i: not the reference's greedy tokens: $out"; exit 1; }
+        grep -qF "generated: $(tr -d ']\n' <"$Q/greedy.txt")," "$out" || { echo "FAIL run $i: not the reference's greedy tokens: $out"; exit 1; }
         ms+=("$(sed -n 's/^decode: .*, \([0-9.]*\) ms per step.*/\1/p' "$out")")
     done
     read -r lo mid hi < <(printf '%s\n' "${ms[@]}" | sort -n | paste -sd' ')

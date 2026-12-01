@@ -8,8 +8,8 @@ difference per tensor and exits 1 when a limit is exceeded.
 
 ## Sub-features
 
-- `mega-greedy`: for `tests/data/reference/planets/tokens.txt`, the `generated:` line
-  equals `tests/data/reference/planets/greedy.txt`.
+- `mega-greedy`: for `tests/data/prompts/planets/tokens.txt`, the `generated:` line
+  equals `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/greedy.txt`.
 - `mega-engine`: `engine [model.gguf] --tokens <tokens.txt> [--generate <n>]` prints the
   first three lines of the engine, then `generated:` and `decode:`. It skips the checksum
   proof. A build for a model without a forward pass (toy) exits 1 with `this build cannot
@@ -41,7 +41,7 @@ difference per tensor and exits 1 when a limit is exceeded.
 ## How to get to it (user POV)
 
 - Configure with `-DMODEL_GGUF=$PWD/models/Qwen_Qwen3-0.6B-bf16.gguf`, build, and run
-  `<dir>/forward --megakernel tests/data/reference/planets/tokens.txt`.
+  `<dir>/forward --megakernel tests/data/prompts/planets/tokens.txt`.
 - `--generate <n>` sets how many tokens to generate. `--check` adds the comparison.
 - ctest runs the engine as `engine.generates_the_reference_tokens`, and the comparison as `megakernel.each_phase_matches_reference` (45 positions)
   and `megakernel.matches_reference_at_333_positions`, and the watchdog as
@@ -54,13 +54,14 @@ Preconditions:
 
 - Doctor passes, the Qwen model is present, and a CUDA GPU is visible to `nvidia-smi`.
 - `S=${TMPDIR:-/tmp}/megakernel-verify/<id>`, `EV=build/verify-evidence/<id>`,
-  `P=tests/data/reference/planets` and `F=$S/engine-build/forward`.
+  `P=tests/data/prompts/planets`, `G=tests/data/models/Qwen_Qwen3-0.6B-bf16/planets` and
+  `F=$S/engine-build/forward`.
 - Build as in [forward-pass.md](./forward-pass.md): `RUN_ID=<id> $V engine
   models/Qwen_Qwen3-0.6B-bf16.gguf`, then `cmake --build $S/engine-build -j --target
   forward`.
 
 - **Engine.** Run `RUN_ID=<id> $V run-engine decode --tokens $P/tokens.txt`. Expect
-  `exit=0`, a `generated:` line equal to `$P/greedy.txt`, and a `decode:` line. Run it with
+  `exit=0`, a `generated:` line equal to `$G/greedy.txt`, and a `decode:` line. Run it with
   `--tokens /nonexistent.txt`, with a file holding `[1, 999999]`, with `--generate 5000`
   and with `--generate 18446744073709551613`: each exits 1 with `cannot open`, `the ID at
   byte 4 is outside the vocabulary of 151936`, `5013 positions are more than the 4096 this
@@ -70,7 +71,7 @@ Preconditions:
   exit 2. ctest runs the first two as `engine.refuses_a_count_that_wraps` and
   `engine.refuses_a_count_past_size_max`.
 - **Greedy.** Run `$F --megakernel $P/tokens.txt > $EV/mega.stdout; echo exit=$?`. Expect
-  `exit=0`, and `diff <(sed -n 's/^generated: //p' $EV/mega.stdout) $P/greedy.txt` to
+  `exit=0`, and `diff <(sed -n 's/^generated: //p' $EV/mega.stdout) $G/greedy.txt` to
   print nothing.
 - **Check.** Run `$F --megakernel --check $P/tokens.txt > $EV/mega-check.stdout; echo
   exit=$?`. Expect `exit=0`, nine table rows, `the megakernel's token is the reference's

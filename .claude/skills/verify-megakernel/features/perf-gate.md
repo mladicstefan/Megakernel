@@ -15,7 +15,8 @@ reports that output next to the baseline below and stays inside the limits.
   (`cuobjdump -sass`). The listing is kept as `gate.sm_89.sass`, to diff against a baseline
   run's.
 - `gate-speed`: `ms/step` is the median of three runs, with the range and the step count.
-  Each run must exit 0 and start with the tokens of `tests/data/reference/planets/greedy.txt`,
+  Each run must exit 0 and start with the tokens of
+  `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/greedy.txt`,
   or the gate fails.
 - `gate-limits`: a change stays inside these, against the baseline:
 

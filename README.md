@@ -33,7 +33,7 @@ cmake --build build -j
 ctest --test-dir build
 
 # Token IDs in, token IDs out.
-build/engine --tokens tests/data/reference/planets/tokens.txt --generate 32
+build/engine --tokens tests/data/prompts/planets/tokens.txt --generate 32
 ```
 
 The engine takes and prints token IDs. It has no tokenizer yet.
