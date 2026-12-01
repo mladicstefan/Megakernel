@@ -20,7 +20,7 @@
     <rect class="ctbox" x="10" y="10" width="300" height="310" rx="6"/>
     <text x="24" y="32" font-weight="500">EngineConfig&lt;Model, Gpu&gt;</text>
     <text x="24" y="60">Model     = BuildModel</text>
-    <text class="dim" x="24" y="84">  (MK_MODEL: Qwen3, from the GGUF)</text>
+    <text class="dim" x="24" y="84">  (ArchModel: Qwen3, src/arch/qwen3.hpp)</text>
     <text x="24" y="108">Kv        = KvBF16</text>
     <text x="24" y="132">n_ctx     = min(MK_N_CTX, context_length)</text>
     <text x="24" y="156">Gpu       = BuildGpu</text>

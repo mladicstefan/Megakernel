@@ -125,7 +125,8 @@ Preconditions:
 - Top-1 agreement is not guaranteed for other prompts. On `planets` the largest logit
   difference is 0.16 and the smallest gap between llama.cpp's best two tokens is 0.13.
 - CMake reads `general.architecture` with the project's reader at configure time, and
-  names the model type `Qwen3` (`src/arch/qwen3.hpp`) for `qwen3`. A stale configure
+  builds the decoders for the `ArchModel` that `src/arch/<architecture>.hpp` names: `Qwen3`
+  (`src/arch/qwen3.hpp`) for `qwen3`. A stale configure
   cannot build the wrong pass: `qwen3.hpp` has a `static_assert` on the architecture.
 - The ctest entries are added only when the dump exists at configure time. After creating
   the dump, rerun `cmake`.

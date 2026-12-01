@@ -23,10 +23,14 @@ exactly the steps they affect.
   `general.architecture` exactly, wherever the key is in the file. The project's reader
   reads it: CMake compiles `gguf_architecture` from the reader's sources at the first
   configure (about 2.5 s, and again when they change) and runs it on every configure. A
-  name in the table in `CMakeLists.txt` (`qwen3`) gets its model type and the decoders. Any
-  other name, or none, prints `No forward pass for this architecture: only the engine is
-  built`. A file the reader rejects stops the configure with one `MODEL_GGUF: <path>: <what>
-  at byte <n>`, as does a `general.architecture` that is not a string or holds a NUL byte.
+  name of `[a-z0-9_]` whose header `src/arch/<name>.hpp` exists (`qwen3`) gets the decoders,
+  `forward_pass` and `forward`, built for the type that header names `ArchModel`; no
+  `CMakeLists.txt` line names an architecture. Any other name, or none, prints `No forward
+  pass for this architecture: only the engine is built`; a name outside `[a-z0-9_]`, such
+  as `../arch/qwen3`, is refused before it becomes part of a path. Adding or removing a
+  header in `src/arch/` reruns the configure at the next build. A file the reader rejects
+  stops the configure with one `MODEL_GGUF: <path>: <what> at byte <n>`, as does a
+  `general.architecture` that is not a string or holds a NUL byte.
 - `build-gpu`: the default is `MK_GPU=detect`. `gpu_probe` (`apps/gpu_probe/main.cu`,
   compiled once by `try_compile`, about 2 s, and run at every configure, about 0.25 s) asks
   the CUDA runtime for device 0 and writes `build/generated/build_gpu.hpp`. Configuring on
@@ -103,6 +107,17 @@ Preconditions:
   (bad magic) at byte 0`, a missing one `cannot open`, a `uint32` architecture `is not a
   string`, one with a NUL byte `holds a NUL byte`, and `qwen3;x` with a newline configures
   with no forward pass.
+- **Architecture by header.** Craft the same shape with `arch=<name>` (the name is
+  `general.architecture` and every key's prefix) and configure a directory for each by hand.
+  `arch=../arch/qwen3`: `MODEL_GGUF architecture: '../arch/qwen3'`, `No forward pass for
+  this architecture`, and `cmake --build <dir> --target help` lists `engine` and no
+  `forward_pass` or `forward`. `arch=qwenx`, or the real 9B file (`qwen35`): the same. Then,
+  in a `git archive` copy of the tree, add one header for the made-up name, `sed
+  's/qwen3/qwenx/g' src/arch/qwen3.hpp >src/arch/qwenx.hpp` (the same `Qwen3` type and
+  `ArchModel`, reading `model::meta::qwenx`), and configure that copy for `arch=qwenx`:
+  `forward_pass` and `forward` appear, and `forward` and `engine` build, with no other edit.
+  Measured on 2026-12-01 (compile only, `-DMK_GPU=Rtx4070TiSuper`): all three as written,
+  and `forward` and `engine` built warning-free for `qwenx`.
 - **GPU.** After `engine`, run
   `grep MK_GPU build/verify-evidence/<id>/engine.configure.log` and
   `grep -o -- '--generate-code=[^ "]*' $S/engine-build/compile_commands.json | sort | uniq -c`.
@@ -141,3 +156,6 @@ Preconditions:
 - The architecture is read when CMake configures, not when the GGUF changes. Replacing the
   file with one of another architecture needs a reconfigure; until then `src/arch/qwen3.hpp`
   fails a `static_assert` on `general.architecture` rather than building the wrong decoder.
+- A header in `src/arch/` without `using ArchModel = <type>;` stops the decoders' compile
+  with `identifier "ArchModel" is undefined` in `config/build.hpp`; one whose type the
+  decoders cannot run stops at `the architecture's ArchModel is not a ModelSpec`.

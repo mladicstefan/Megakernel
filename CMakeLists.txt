@@ -203,24 +203,26 @@ if(MODEL_GGUF)
   endif()
   message(STATUS "MODEL_GGUF architecture: '${MODEL_ARCH}'")
 
-  # The architectures with a decoder: the model type, defined in src/arch/<architecture>.hpp,
-  # and the decoder's sources. Another size of one of them is another MODEL_GGUF, no edit.
-  set(MK_MODEL_qwen3 Qwen3)
-  set(MK_DECODER_qwen3 src/reference/forward.cu src/megakernel/megakernel.cu)
-  # The value comes from the file: it names a variable only when it is a plain name.
-  set(MK_MODEL "")
+  # An architecture has a decoder exactly when src/arch/<architecture>.hpp exists; that header
+  # names its model type ArchModel. Globbed so that adding or removing one reconfigures.
+  file(GLOB arch_headers CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/arch/*.hpp)
+  set(arch_header "")
+  # The value comes from the file: it becomes part of a path only when it is a plain name.
   if(MODEL_ARCH MATCHES "^[a-z0-9_]+$")
-    set(MK_MODEL "${MK_MODEL_${MODEL_ARCH}}")
+    set(arch_header ${CMAKE_SOURCE_DIR}/src/arch/${MODEL_ARCH}.hpp)
+    if(NOT arch_header IN_LIST arch_headers)
+      set(arch_header "")
+    endif()
   endif()
 
-  if(MK_MODEL)
+  if(arch_header)
     # The reference forward pass and the megakernel, and the tool that checks the first
     # against llama.cpp's dumps and the second against the first.
-    add_library(forward_pass STATIC ${MK_DECODER_${MODEL_ARCH}} ${GEN_DIR}/model.hpp)
+    add_library(forward_pass STATIC src/reference/forward.cu src/megakernel/megakernel.cu
+      ${GEN_DIR}/model.hpp)
     target_link_libraries(forward_pass PUBLIC weights)
     # config/build.hpp's BuildModel.
-    target_compile_definitions(forward_pass PUBLIC MK_MODEL=${MK_MODEL}
-      MK_MODEL_HEADER="arch/${MODEL_ARCH}.hpp")
+    target_compile_definitions(forward_pass PUBLIC MK_ARCH_HEADER="arch/${MODEL_ARCH}.hpp")
 
     # The engine decodes through the megakernel when its model has a forward pass.
     target_link_libraries(engine PRIVATE forward_pass)

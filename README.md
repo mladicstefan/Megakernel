@@ -49,7 +49,8 @@ forces the generated type. `-DMK_N_CTX=<n>` (default 4096) caps the positions th
 cache holds.
 
 The model is a type too. CMake reads the file's `general.architecture` with the project's
-own GGUF reader and names the model type for it, `Qwen3` in `src/arch/qwen3.hpp`. That type
+own GGUF reader and builds the decoders for the header named after it, which names the
+model type: `Qwen3` in `src/arch/qwen3.hpp`. That type
 reads every number from `model.hpp`, so another qwen3 model is another `-DMODEL_GGUF` and
 nothing else. A model the megakernel cannot run fails to compile with the reason.
 
@@ -174,7 +175,7 @@ The output matrix already runs at the memory limit. The layers are 11% above it.
 | Item | State |
 |---|---|
 | Another qwen3 model | A model is a type, `Qwen3`, behind the `ModelSpec` concept, and another size is another `-DMODEL_GGUF`. Checked on crafted shapes; no second real model has run. Qwen3-4B does not fit the megakernel's static shared memory. |
-| Another model architecture | The decoders are written for the qwen3 graph only. A second architecture is a second model type and a row in CMake's table, plus its own Q/K norm and RoPE. |
+| Another model architecture | The decoders are written for the qwen3 graph only. A second architecture is a second header in `src/arch/`, named for it, plus its own Q/K norm and RoPE. |
 | Another GPU | A GPU is one type. The build finds the installed one, or `-DMK_GPU` names one. `Rtx5070` compiles for sm_120. It has not been run, and its capacity comes from the specification. A card with no type in the catalogue builds with a generated one. Its blocks per SM are derived from the driver's limits; the preference within that range was measured on the RTX 4070 Ti SUPER only. |
 | KV cache below 16 bits | Would be a new format type. None exists. |
 | One launch for many tokens | Still one launch per token. |
