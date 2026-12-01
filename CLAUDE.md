@@ -36,8 +36,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `weight_format.hpp` (weight formats as types: the `WeightFormat` concept, the registry
   `FormatOf<DType>`, and `Matrix`, a tensor handle whose type is its format and shape),
   `format_bf16.hpp` (`BF16` and its row kernel), `format_q8_0.hpp` (`Q8_0` and its row
-  kernel), `formats.hpp` (every format, which architecture headers include; another format
-  is another such header and its line there),
+  kernel), `format_q4_k.hpp` (`Q4_K` and its row kernel), `formats.hpp` (every format,
+  which architecture headers include; another format is another such header and its line
+  there),
   `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
   size, the full-warp mask, the static shared memory limit).
@@ -79,7 +80,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
   `megakernel/phases_test.cpp`, `megakernel/cost_test.cpp`, `config/model_spec_test.cpp`,
   `config/gpu_catalogue_test.cpp` and `config/weight_format_test.cpp` (one binary,
-  `host_test`); `megakernel/neg/*.cpp` (schedules, block sizes and grids that must fail to
+  `host_test`); `config/formats_device_test.cu` (each format's row kernel against its
+  `weight()`, and its read rate: compiled in every build, run only in a build for a model);
+  `megakernel/neg/*.cpp` (schedules, block sizes and grids that must fail to
   compile, each with the message ctest's `effects.*` and `grid.*` tests match);
   `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);
   `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
