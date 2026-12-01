@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 using namespace gguf;
 using namespace std::string_view_literals;
@@ -58,6 +59,10 @@ static_assert(model::tensors[1].offset == 32u);
 static_assert(model::tensors[1].bytes == 8u);
 
 static_assert(mk::find(model::tensors, "b").offset == 32u);
+
+// An absent layer field is Tensor{}; a real tensor at offset 0 is still present.
+static_assert(!mk::present(mk::Tensor{}));
+static_assert(mk::present(model::tensors[0]) && model::tensors[0].offset == 0u);
 // A name that is not in the table does not compile. Uncomment to see GCC say
 // "call to non-'constexpr' function 'void mk::tensor_name_not_found()'":
 // static_assert(mk::find(model::tensors, "nope").offset == 0u);
@@ -247,18 +252,83 @@ TEST(Emit, KeyBecomesNestedNamespace) {
     EXPECT_EQ(key_line("flag", ValueType::Bool, true), "inline constexpr bool flag = true;");
 }
 
-TEST(Emit, RejectsKeysThatAreNotIdentifiers) {
+namespace {
+// The lines between "namespace meta {" and its end, for a model of bool keys in this order.
+std::string meta_of(std::initializer_list<std::string_view> keys) {
+    Model m{};
+    for (const std::string_view key : keys) {
+        m.metadata.push_back({key, ValueType::Bool, true});
+    }
+    const std::string          text    = emitted(m);
+    constexpr std::string_view opening = "namespace meta {\n";
+    const std::size_t          start   = text.find(opening) + opening.size();
+    return text.substr(start, text.find("} // namespace meta\n") - start);
+}
+
+std::string skipped_line(std::size_t n) {
+    return std::format("// {} metadata key(s) skipped: a part is not a C++ identifier, the key "
+                       "repeats, or a shorter key holds a value where it needs a namespace.\n",
+                       n);
+}
+} // namespace
+
+// A key C++ cannot name leaves only a count in the header; the keys next to it stay.
+TEST(Emit, SkipsKeysThatAreNotIdentifiers) {
     for (const std::string_view key : {"a..b", "1a.b", "a.b-c", "a.", "", "a b", ".a", "a.1"}) {
-        const std::string e = error_of(with_key(key, ValueType::Bool, true));
-        EXPECT_TRUE(e.contains(std::format("\"{}\"", key))) << e;
-        EXPECT_FALSE(e.contains('\n')) << e;
+        EXPECT_EQ(meta_of({key}), skipped_line(1)) << key;
+    }
+    EXPECT_EQ(meta_of({"general.base_model.0.name", "a.b", "a.c-d"}),
+              "namespace a { inline constexpr bool b = true; }\n" + skipped_line(2));
+}
+
+// A name cannot be a value and a namespace: the shorter key keeps its value, and every key
+// under it is skipped, in either file order.
+TEST(Emit, SkipsKeysUnderAValue) {
+    const std::string kept = "namespace general { inline constexpr bool license = true; }\n";
+    EXPECT_EQ(meta_of({"general.license", "general.license.link"}), kept + skipped_line(1));
+    EXPECT_EQ(meta_of({"general.license.link", "general.license"}), kept + skipped_line(1));
+    // Several under one value, at any depth, with or without the level between.
+    EXPECT_EQ(meta_of({"a.b.c", "a.b", "a.b.d", "a.b.c.e", "a.b.x.y"}),
+              "namespace a { inline constexpr bool b = true; }\n" + skipped_line(4));
+    EXPECT_EQ(meta_of({"a.b.c", "a"}), "inline constexpr bool a = true;\n" + skipped_line(1));
+    // Sharing letters is not nesting: "a.bc" and "a.b_c" are not under "a.b".
+    EXPECT_EQ(meta_of({"a.bc", "a.b", "a.b_c"}),
+              "namespace a { inline constexpr bool bc = true; }\n"
+              "namespace a { inline constexpr bool b = true; }\n"
+              "namespace a { inline constexpr bool b_c = true; }\n");
+}
+
+// Two keys with one name (the reader refuses such a file): neither is the one, so both go, and
+// a key under them is no longer under a value.
+TEST(Emit, SkipsRepeatedKeys) {
+    EXPECT_EQ(meta_of({"a.b", "a.b"}), skipped_line(2));
+    EXPECT_EQ(meta_of({"a.b.c", "a.b", "a.b"}),
+              "namespace a::b { inline constexpr bool c = true; }\n" + skipped_line(2));
+    EXPECT_EQ(meta_of({"a.b", "a.b", "a.b.c"}),
+              "namespace a::b { inline constexpr bool c = true; }\n" + skipped_line(2));
+}
+
+// A skipped key's text is untrusted: a newline would end a comment and start code, "*/" would
+// end a block comment. None of it reaches the header.
+TEST(Emit, SkippedKeyTextStaysOut) {
+    for (const std::string_view key : {"a.b\n#error x", "a.*/ #error x", "a.b\\"}) {
+        Model m = with_key(key, ValueType::String, "v"sv);
+        const std::string text = emitted(m);
+        EXPECT_FALSE(text.contains("#error")) << text;
+        EXPECT_FALSE(text.contains("*/")) << text;
+        EXPECT_FALSE(text.contains("\\\n")) << text;
+        EXPECT_TRUE(text.contains(skipped_line(1))) << text;
     }
 }
 
-// The message stays on one line even when the key does not.
+// The message stays on one line even when the key does not. The architecture names the
+// block_count key the layer check reads, whether or not the header can name it.
 TEST(Emit, ErrorEscapesTheKey) {
-    const std::string e = error_of(with_key("a\nb", ValueType::Bool, true));
-    EXPECT_TRUE(e.contains(R"("a\012b")")) << e;
+    Model m = with_tensors({"blk.0.w"});
+    m.metadata.push_back({"general.architecture", ValueType::String, "a\nb"sv});
+    m.metadata.push_back({"a\nb.block_count", ValueType::Uint32, std::uint64_t{3}});
+    const std::string e = error_of(m);
+    EXPECT_TRUE(e.contains(R"("a\012b.block_count")")) << e;
     EXPECT_FALSE(e.contains('\n')) << e;
 }
 
@@ -407,20 +477,76 @@ TEST(Emit, NoBlockTensorsNoLayers) {
     }
 }
 
-// The point of the table: a hole fails the generator, with the name of the tensor it wants.
-TEST(Emit, RejectsMissingLayerTensor) {
-    // One tensor of one layer.
-    EXPECT_TRUE(error_of(with_tensors(
-                             {"blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.1.attn_q.weight"}))
-                    .contains("\"blk.1.attn_k.weight\""));
-    EXPECT_TRUE(error_of(with_tensors(
-                             {"blk.0.attn_q.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight"}))
-                    .contains("\"blk.0.attn_k.weight\""));
-    // A whole layer. The second index must not make the tool count that far.
-    EXPECT_TRUE(error_of(with_tensors({"blk.0.w", "blk.2.w"})).contains("\"blk.1.w\""));
-    EXPECT_TRUE(
-        error_of(with_tensors({"blk.0.w", "blk.18446744073709551615.w"})).contains("\"blk.1.w\""));
-    EXPECT_TRUE(error_of(with_tensors({"blk.1.w"})).contains("\"blk.0.w\""));
+// Layer is the union of the layers' fields; a field a layer lacks is {}, an absent tensor.
+TEST(Emit, LayerLacksAField) {
+    const std::string text = emitted(
+        with_tensors({"blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.1.attn_q.weight"}));
+    EXPECT_TRUE(text.contains("struct Layer { mk::Tensor q, k; };\n")) << text;
+    EXPECT_TRUE(text.contains("inline constexpr Layer layers[2] = {\n"
+                              "    {tensors[0], tensors[1]},\n"
+                              "    {tensors[2], {}},\n"
+                              "};\n"))
+        << text;
+}
+
+// Two kinds of layer, as in a hybrid model: each row has the other kind's fields absent.
+TEST(Emit, TwoLayerKinds) {
+    const std::string text = emitted(with_tensors({"blk.0.attn_q.weight",
+                                                   "blk.0.ffn_up.weight",
+                                                   "blk.1.ssm_a",
+                                                   "blk.1.ffn_up.weight",
+                                                   "blk.2.ssm_a",
+                                                   "blk.2.ffn_up.weight"}));
+    EXPECT_TRUE(text.contains("struct Layer { mk::Tensor q, up, ssm_a; };\n")) << text;
+    EXPECT_TRUE(text.contains("inline constexpr Layer layers[3] = {\n"
+                              "    {tensors[0], tensors[1], {}},\n"
+                              "    {{}, tensors[3], tensors[2]},\n"
+                              "    {{}, tensors[5], tensors[4]},\n"
+                              "};\n"))
+        << text;
+}
+
+// A layer with no tensor at all is a hole the file cannot mean. The later index must not make
+// the tool count that far.
+TEST(Emit, RejectsLayerGap) {
+    for (const std::string_view later : {"blk.2.w", "blk.18446744073709551615.w"}) {
+        const std::string e = error_of(with_tensors({"blk.0.w", later}));
+        EXPECT_TRUE(e.contains(std::format("\"{}\"", later))) << e;
+        EXPECT_TRUE(e.contains("layer 1 has no tensor")) << e;
+    }
+    const std::string e = error_of(with_tensors({"blk.1.w"}));
+    EXPECT_TRUE(e.contains("\"blk.1.w\"") && e.contains("layer 0 has no tensor")) << e;
+}
+
+// Each layer its own field makes the table n x n: a hostile file must not get a header that
+// grows with the square of its tensors. 256 x 256 is exactly the limit, 257 x 257 is past it.
+TEST(Emit, RejectsLayerTableTooLarge) {
+    const auto diagonal = [](std::size_t n, std::vector<std::string>& names) {
+        names.clear();
+        for (std::size_t i = 0; i < n; ++i) {
+            names.push_back(std::format("blk.{}.f{}", i, i));
+        }
+        Model m{};
+        for (const std::string& name : names) {
+            m.tensors.push_back({name, 1, {4, 1, 1, 1}, TensorType::F32, 0, 4, 16});
+        }
+        return m;
+    };
+    std::vector<std::string> names;
+    EXPECT_TRUE(emitted(diagonal(256, names)).contains("inline constexpr Layer layers[256]"));
+    const std::string e = error_of(diagonal(257, names));
+    EXPECT_TRUE(e.contains("257 layers x 257 fields, more than 65536 slots")) << e;
+}
+
+// n_dims 0 is how an absent tensor reads, so a real one in a layer cannot have it.
+TEST(Emit, RejectsLayerTensorWithoutDims) {
+    Model m{};
+    m.tensors.push_back({"blk.0.w", 0, {1, 1, 1, 1}, TensorType::F32, 0, 1, 4});
+    const std::string e = error_of(m);
+    EXPECT_TRUE(e.contains("\"blk.0.w\"") && e.contains("n_dims 0")) << e;
+    // Outside a layer it is just a tensor.
+    m.tensors[0].name = "scalar";
+    EXPECT_TRUE(emitted(m).contains("{\"scalar\"sv, 0u,"));
 }
 
 TEST(Emit, RejectsTwoTensorsForOneLayerField) {
@@ -469,6 +595,8 @@ TEST(Emit, ArchAliasNeedsANamespaceToPointAt) {
     // No key under "qwen3.": "qwen3x.y" only shares the letters.
     EXPECT_FALSE(emitted(with_arch("qwen3"sv, "qwen3x.y")).contains("namespace arch"));
     EXPECT_FALSE(emitted(with_arch("qwen3"sv, "qwen3")).contains("namespace arch"));
+    // The one key under "qwen3." is skipped, so no namespace qwen3 is declared.
+    EXPECT_FALSE(emitted(with_arch("qwen3"sv, "qwen3.0")).contains("namespace arch"));
     // Not an identifier.
     EXPECT_FALSE(emitted(with_arch("my-arch"sv, "my.x")).contains("namespace arch"));
     // Not an identifier, yet a key does start with "a.b.".
