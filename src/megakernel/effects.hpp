@@ -1,0 +1,428 @@
+#pragma once
+#include <concepts>
+#include <cstdint>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
+// What an op touches, as types (its effects), and the proofs that a cut of an op list into
+// phases is valid. A phase is what every block runs between two grid barriers. The generator
+// that proposes a cut is not trusted: the checker re-proves any cut, written or generated
+// (docs/FUSION.md, section 2, states the theorem). Each proof is a constexpr function that
+// returns a value a host test can inspect; Valid and DistinctIds assert them with one message
+// per violated fact. nvcc compiles this header: C++20 only. No device code calls a proof yet,
+// so none is MK_HOST_DEVICE.
+namespace mk::fusion {
+// Where a buffer lives. Grid: device memory every block sees, written and read within a step.
+// State: device memory that outlives the step (the KV cache). Block: shared memory, one copy
+// per block, so blocks never race on it.
+enum class Scope : unsigned char { Grid, State, Block };
+
+// A buffer is a type with a scope. The type is its identity.
+template <class B>
+concept Buffer = requires {
+    { B::scope } -> std::convertible_to<Scope>;
+};
+
+// How an op's work splits a buffer among the grid: who owns which element. All: every block
+// touches every element. Rows: rows_of over the grid's warps, of n rows. Units: unit u (a
+// head) belongs to block u, of n units. PerBlock: block b owns slot b. One: block 0 owns
+// everything. Two accesses have the same owners exactly when their Parts are equal and not All.
+enum class Over : unsigned char { All, Rows, Units, PerBlock, One };
+struct Part {
+    Over          over;
+    std::uint64_t n;
+    constexpr bool operator==(const Part&) const = default;
+};
+struct All {
+    static constexpr Part part{Over::All, 0};
+};
+template <std::uint64_t N>
+struct Rows {
+    static constexpr Part part{Over::Rows, N};
+};
+template <std::uint64_t N>
+struct Units {
+    static constexpr Part part{Over::Units, N};
+};
+struct PerBlock {
+    static constexpr Part part{Over::PerBlock, 0};
+};
+struct One {
+    static constexpr Part part{Over::One, 0};
+};
+template <class P>
+concept Partition = requires {
+    { P::part } -> std::convertible_to<Part>;
+};
+
+// Read: the op reads the elements it owns. Write: it writes them. Update: it reads, then
+// writes the same elements in place.
+enum class Mode : unsigned char { Read, Write, Update };
+constexpr bool writes(Mode m) {
+    return m != Mode::Read;
+}
+constexpr bool reads(Mode m) {
+    return m != Mode::Write;
+}
+
+// A type's identity as a value: FNV-1a of the compiler's spelling of this function, which
+// names T. Not the address of a variable per type: g++ -fsanitize=undefined refuses to compare
+// two variables' addresses in a constant expression. DistinctIds proves no two types collide.
+template <class T>
+constexpr std::uint64_t type_id() {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const char* p = __PRETTY_FUNCTION__; *p != 0; ++p) {
+        h = (h ^ static_cast<unsigned char>(*p)) * 1099511628211ULL;
+    }
+    return h;
+}
+template <class T>
+inline constexpr std::uint64_t id_of = type_id<T>();
+
+// One access, as a value the proofs compare.
+struct Access {
+    std::uint64_t id;
+    Scope         scope;
+    Mode          mode;
+    Part          part;
+};
+template <Buffer B, Partition P, Mode M>
+struct Acc {
+    using buffer                  = B;
+    static constexpr Access value = {id_of<B>, B::scope, M, P::part};
+};
+template <Buffer B, Partition P = All>
+using Rd = Acc<B, P, Mode::Read>;
+template <Buffer B, Partition P>
+using Wr = Acc<B, P, Mode::Write>;
+template <Buffer B, Partition P>
+using Up = Acc<B, P, Mode::Update>;
+
+// An op's effects: every access it makes, as one list.
+template <class... As>
+struct Effects {
+    static constexpr unsigned count = sizeof...(As);
+    static constexpr Access   list[count == 0 ? 1 : count] = {As::value...};
+};
+template <class O>
+concept Op = requires {
+    { O::effects::count } -> std::convertible_to<unsigned>;
+    { O::effects::list[0] } -> std::convertible_to<Access>;
+};
+
+// A schedule is a list of ops in program order, as Seq or any other list template. A phase
+// starts at the first op and after every Barrier.
+template <class... Items>
+struct Seq {};
+struct Barrier {
+    using effects = Effects<>;
+};
+
+// Why a schedule is not valid. The first four are what pair_hazard finds between an access x of
+// an earlier op and an access y of a later op of one phase.
+enum class Hazard : unsigned char {
+    None,
+    Flow,     // x writes what y reads, on another block
+    Anti,     // x reads what y writes, on another block
+    Output,   // x and y write one buffer with different owners
+    WriteAll, // an op writes a device buffer from every block
+    Unread,   // an op reads a buffer nothing earlier wrote
+};
+// None for two buffers, a block's own shared memory, two reads, or one owner per element.
+constexpr Hazard pair_hazard(const Access& x, const Access& y) {
+    if (x.id != y.id || x.scope == Scope::Block || (!writes(x.mode) && !writes(y.mode)) ||
+        (x.part == y.part && x.part.over != Over::All)) {
+        return Hazard::None;
+    }
+    if (writes(x.mode) && reads(y.mode)) {
+        return Hazard::Flow;
+    }
+    if (reads(x.mode) && writes(y.mode)) {
+        return Hazard::Anti;
+    }
+    return Hazard::Output;
+}
+
+// What a proof found: the hazard, ops a and b of the schedule (a before b; equal for a fault
+// of one op), and the index of b's access that has it.
+struct Violation {
+    Hazard   kind = Hazard::None;
+    unsigned a = 0, b = 0, access = 0;
+};
+
+// Where a schedule of N ops is cut into phases: starts[i] when op i begins one.
+template <unsigned N>
+struct Cut {
+    bool starts[N == 0 ? 1 : N] = {};
+    constexpr bool operator==(const Cut&) const = default;
+};
+template <unsigned N>
+constexpr unsigned phases(const Cut<N>& cut) {
+    unsigned p = 0;
+    for (unsigned i = 0; i < N; ++i) {
+        p += cut.starts[i] ? 1 : 0;
+    }
+    return p;
+}
+
+// A schedule as values: its ops' accesses in one array, and its cut as written.
+template <class S>
+struct Flat;
+template <template <class...> class L, class... Items>
+    requires(Op<Items> && ...)
+struct Flat<L<Items...>> {
+    template <class I>
+    static constexpr bool is_barrier = std::is_same_v<I, Barrier>;
+    static constexpr unsigned n        = (0U + ... + (is_barrier<Items> ? 0U : 1U));
+    static constexpr unsigned accesses = (0U + ... + Items::effects::count);
+    // The ops alone, in order, so a diagnostic can name op i.
+    using ops = decltype(std::tuple_cat(
+        std::declval<std::conditional_t<is_barrier<Items>, std::tuple<>, std::tuple<Items>>>()...));
+    struct Values {
+        Access   acc[accesses + 1] = {};
+        unsigned first[n + 1]      = {}; // op i's accesses are acc[first[i]] to acc[first[i + 1] - 1]
+        Cut<n>   written           = {};
+    };
+    static constexpr Values values = [] {
+        Values   v{};
+        unsigned op = 0, a = 0;
+        bool     starts = true;
+        auto     add    = [&](bool barrier, unsigned count, const Access* list) {
+            if (barrier) {
+                starts = true;
+                return;
+            }
+            v.written.starts[op] = starts;
+            starts               = false;
+            v.first[op++]        = a;
+            for (unsigned k = 0; k < count; ++k) {
+                v.acc[a++] = list[k];
+            }
+        };
+        (add(is_barrier<Items>, Items::effects::count, Items::effects::list), ...);
+        v.first[op] = a;
+        return v;
+    }();
+};
+template <class S>
+inline constexpr unsigned ops_of = Flat<S>::n;
+
+// The first hazard between op a and a later op b of a schedule, if any.
+template <class S>
+constexpr Violation ops_conflict(unsigned a, unsigned b) {
+    const auto& v = Flat<S>::values;
+    for (unsigned j = v.first[b]; j < v.first[b + 1]; ++j) {
+        for (unsigned i = v.first[a]; i < v.first[a + 1]; ++i) {
+            if (const Hazard h = pair_hazard(v.acc[i], v.acc[j]); h != Hazard::None) {
+                return {h, a, b, j - v.first[b]};
+            }
+        }
+    }
+    return {};
+}
+
+// The generator: it starts a phase only at an op that conflicts with one already in the
+// phase. A hazard is a relation between two ops, so this gives the fewest phases for the order.
+template <class S>
+constexpr Cut<ops_of<S>> greedy_cut() {
+    Cut<ops_of<S>> cut{};
+    unsigned       start = 0;
+    for (unsigned b = 0; b < ops_of<S>; ++b) {
+        for (unsigned a = start; a < b; ++a) {
+            if (ops_conflict<S>(a, b).kind != Hazard::None) {
+                cut.starts[b] = true;
+                start         = b;
+                break;
+            }
+        }
+    }
+    cut.starts[0] = true;
+    return cut;
+}
+
+// The checker, H1 to H4: no two ops of a phase have a flow, anti or output hazard, and no op
+// writes a device buffer from every block.
+template <class S>
+constexpr Violation check_phases(const Cut<ops_of<S>>& cut) {
+    const auto& v     = Flat<S>::values;
+    unsigned    start = 0;
+    for (unsigned b = 0; b < ops_of<S>; ++b) {
+        if (cut.starts[b]) {
+            start = b;
+        }
+        for (unsigned j = v.first[b]; j < v.first[b + 1]; ++j) {
+            const Access& y = v.acc[j];
+            if (writes(y.mode) && y.scope != Scope::Block && y.part.over == Over::All) {
+                return {Hazard::WriteAll, b, b, j - v.first[b]};
+            }
+        }
+        for (unsigned a = start; a < b; ++a) {
+            if (const Violation c = ops_conflict<S>(a, b); c.kind != Hazard::None) {
+                return c;
+            }
+        }
+    }
+    return {};
+}
+
+// The fewest phases any valid cut of the same op order has, by dynamic programming over every
+// cut: the generator's result must equal it.
+template <class S>
+constexpr unsigned min_phases() {
+    constexpr unsigned n = ops_of<S>;
+    unsigned           best[n + 1] = {};
+    for (unsigned i = 1; i <= n; ++i) {
+        best[i] = ~0U;
+        for (unsigned j = 0; j < i; ++j) { // the last phase is ops j to i - 1
+            bool ok = true;
+            for (unsigned b = j; b < i && ok; ++b) {
+                for (unsigned a = j; a < b && ok; ++a) {
+                    ok = ops_conflict<S>(a, b).kind == Hazard::None;
+                }
+            }
+            if (ok && best[j] + 1 < best[i]) {
+                best[i] = best[j] + 1;
+            }
+        }
+    }
+    return best[n];
+}
+
+// H5, well ordered: every Grid or Block buffer an op reads was written by an earlier op or is
+// one of Given, which enter the schedule written. A State buffer holds the last step's value.
+template <class S, Buffer... Given>
+constexpr Violation well_ordered() {
+    const auto&   v = Flat<S>::values;
+    std::uint64_t written[sizeof...(Given) + Flat<S>::accesses + 1] = {id_of<Given>...};
+    unsigned      count = sizeof...(Given);
+    for (unsigned o = 0; o < ops_of<S>; ++o) {
+        for (unsigned j = v.first[o]; j < v.first[o + 1]; ++j) {
+            const Access& x    = v.acc[j];
+            bool          seen = x.scope == Scope::State;
+            for (unsigned k = 0; k < count; ++k) {
+                seen = seen || written[k] == x.id;
+            }
+            if (reads(x.mode) && !seen) {
+                return {Hazard::Unread, o, o, j - v.first[o]};
+            }
+        }
+        for (unsigned j = v.first[o]; j < v.first[o + 1]; ++j) {
+            if (writes(v.acc[j].mode)) {
+                written[count++] = v.acc[j].id;
+            }
+        }
+    }
+    return {};
+}
+
+// One assertion per violated fact, instantiated with the schedule, the two ops and the buffer,
+// so the compiler's "In instantiation of" line names them.
+template <class S, Hazard K, class OpA, class OpB, class Buf>
+struct Proof {
+    static_assert(K != Hazard::Flow,
+                  "invalid fusion (flow): in one phase, op OpB reads buffer Buf that op OpA "
+                  "writes on other blocks; their partitions differ, so a grid barrier must "
+                  "separate them");
+    static_assert(K != Hazard::Anti,
+                  "invalid fusion (anti): in one phase, op OpB overwrites buffer Buf that op OpA "
+                  "still reads on other blocks; separate them by a barrier or give OpB a second "
+                  "buffer");
+    static_assert(K != Hazard::Output,
+                  "invalid fusion (output): in one phase, ops OpA and OpB both write buffer Buf "
+                  "with different owners");
+    static_assert(K != Hazard::WriteAll,
+                  "invalid op: every block writes all of device buffer Buf (partition All)");
+    static_assert(K != Hazard::Unread,
+                  "ill-ordered schedule: op OpB reads buffer Buf, which no earlier op writes and "
+                  "which does not enter the schedule written");
+    static constexpr bool ok = K == Hazard::None;
+};
+template <class E, unsigned J>
+struct BufferAt {
+    using type = void;
+};
+template <class... As, unsigned J>
+    requires(J < sizeof...(As))
+struct BufferAt<Effects<As...>, J> {
+    using type = typename std::tuple_element_t<J, std::tuple<As...>>::buffer;
+};
+
+// The schedule S, cut as written, holds H1 to H5 with the buffers Given on entry.
+template <class S, Buffer... Given>
+struct Valid {
+    static constexpr Violation hazard = check_phases<S>(Flat<S>::values.written);
+    static constexpr Violation v =
+        hazard.kind != Hazard::None ? hazard : well_ordered<S, Given...>();
+    template <unsigned I>
+    using op = std::tuple_element_t<I, typename Flat<S>::ops>;
+    static constexpr bool ok = Proof<S, v.kind, op<v.a>, op<v.b>,
+                                     typename BufferAt<typename op<v.b>::effects, v.access>::type>::ok;
+};
+
+// H0, identity: the proofs compare buffers by id_of, a hash, so no two buffer types of a
+// schedule may share one. The buffers of S, each once, in first-seen order:
+template <class Seen, class... Bs>
+struct Unique {
+    using type = Seen;
+};
+template <class... Us, class B, class... Bs>
+struct Unique<std::tuple<Us...>, B, Bs...> {
+    using type = typename Unique<
+        std::conditional_t<(std::is_same_v<B, Us> || ...), std::tuple<Us...>, std::tuple<Us..., B>>,
+        Bs...>::type;
+};
+template <class E>
+struct BuffersOfOp;
+template <class... As>
+struct BuffersOfOp<Effects<As...>> {
+    using type = std::tuple<typename As::buffer...>;
+};
+template <class Bs>
+struct UniqueOf;
+template <class... Bs>
+struct UniqueOf<std::tuple<Bs...>> {
+    using type = typename Unique<std::tuple<>, Bs...>::type;
+};
+template <class S>
+struct BuffersOfT;
+template <template <class...> class L, class... Items>
+struct BuffersOfT<L<Items...>> {
+    using type = typename UniqueOf<decltype(std::tuple_cat(
+        std::declval<typename BuffersOfOp<typename Items::effects>::type>()...))>::type;
+};
+template <class S>
+using BuffersOf = typename BuffersOfT<S>::type;
+
+// The first two types of a tuple of different types that share an id, if any.
+struct Collision {
+    unsigned i = 0, j = 0;
+    bool     found = false;
+};
+template <class... Ts>
+constexpr Collision first_collision(std::tuple<Ts...>) {
+    const std::uint64_t ids[sizeof...(Ts) + 1] = {id_of<Ts>...};
+    for (unsigned i = 0; i < sizeof...(Ts); ++i) {
+        for (unsigned j = i + 1; j < sizeof...(Ts); ++j) {
+            if (ids[i] == ids[j]) {
+                return {i, j, true};
+            }
+        }
+    }
+    return {};
+}
+template <class T, class U, bool Collide>
+struct IdCollision {
+    static_assert(!Collide, "two different types T and U have the same id_of (a 64-bit hash "
+                            "collision): rename one of them");
+    static constexpr bool ok = true;
+};
+// The buffers of schedule S have distinct ids.
+template <class S>
+struct DistinctIds {
+    using Bs                     = BuffersOf<S>;
+    static constexpr Collision c = first_collision(Bs{});
+    static constexpr bool      ok =
+        IdCollision<std::tuple_element_t<c.i, Bs>, std::tuple_element_t<c.j, Bs>, c.found>::ok;
+};
+} // namespace mk::fusion
