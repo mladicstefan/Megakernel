@@ -1,6 +1,7 @@
 #pragma once
 #include "config/config.hpp"
 #include "megakernel/effects.hpp"
+#include "megakernel/schedule.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -8,10 +9,10 @@
 #include <utility>
 
 // The megakernel's phases as declarations: the buffers they use and what each phase touches
-// (its effects), and the schedule of a decode step. megakernel.cu defines what each phase
-// runs. The proofs and the sizes derived from these declarations (effects.hpp) need nothing
-// else, so a host test evaluates them for any model and grid. nvcc compiles this header: C++20
-// only.
+// (its effects), the schedule of a decode step, and the grid it runs on. megakernel.cu defines
+// what each phase runs. The proofs and the sizes derived from these declarations (effects.hpp)
+// need nothing else, so a host test evaluates them for any model and grid. nvcc compiles this
+// header: C++20 only.
 namespace mk {
 // What the kernel derives from the model's numbers.
 template <MegakernelConfig C>
@@ -32,10 +33,6 @@ template <MegakernelConfig C>
 constexpr unsigned attention_members(unsigned blocks) {
     return blocks / C::Model::n_head_kv;
 }
-
-// The build's grid, as a Block buffer's size takes it.
-template <MegakernelConfig C>
-constexpr fusion::GridShape shape_of = {Grid<C>::blocks, Grid<C>::warps_per_block};
 
 // The buffers the phases use, as the types their effects name.
 namespace buf {
@@ -289,4 +286,40 @@ using StepOps = fusion::Launch<
     fusion::Run<1, std::tuple<PhaseOp<EmbedPhase, C>, fusion::Barrier>>,
     fusion::Run<C::Model::n_layer, LayerOps<C, Phases>>,
     fusion::Run<1, std::tuple<PhaseOp<LogitsPhase, C>, fusion::Barrier, PhaseOp<PickPhase, C>>>>;
+
+// The megakernel's grid for configuration C: on every SM of its GPU, the blocks per SM C
+// prefers, moved into the range its model allows there. Here, not in config.hpp, because the
+// range counts the shared memory the phases above declare.
+template <MegakernelConfig C>
+struct Grid {
+    static constexpr unsigned threads         = C::threads;
+    static constexpr unsigned warps_per_block = threads / warp_size;
+    static_assert(threads % warp_size == 0, "a block is a whole number of warps");
+
+    static constexpr BlocksPerSm range = blocks_per_sm_range<typename C::Gpu>(
+        threads, C::Model::n_head_kv, C::Model::n_vocab, [](unsigned b) {
+            return fusion::shared_bytes(StepOps<C>{}, {C::Gpu::sms * b, warps_per_block});
+        });
+    // An empty range, by the limit that empties it.
+    static_assert(!range.empty() || range.binds != Limit::BlocksPerSm,
+                  "no blocks per SM run the megakernel: giving every KV head a block takes more "
+                  "blocks per SM than the GPU's max_blocks_per_sm");
+    static_assert(!range.empty() || range.binds != Limit::ThreadsPerSm,
+                  "no blocks per SM run the megakernel: the fewest that give every KV head a "
+                  "block have more threads than the GPU's threads_per_sm");
+    static_assert(!range.empty() || range.binds != Limit::SharedPerSm,
+                  "no blocks per SM run the megakernel: the fewest that give every KV head a "
+                  "block do not fit in the shared memory of one SM, the GPU's shared_per_sm");
+    static_assert(!range.empty() || range.binds != Limit::Split32Bits,
+                  "no blocks per SM run the megakernel: the fewest that give every KV head a "
+                  "block have more warps * n_vocab than 32 bits hold, which rows_of computes in");
+
+    static constexpr unsigned blocks_per_sm = range.clamp(C::preferred_blocks_per_sm);
+    static constexpr unsigned blocks        = C::Gpu::sms * blocks_per_sm;
+    static constexpr unsigned warps         = blocks * warps_per_block;
+};
+
+// The build's grid, as a Block buffer's size takes it.
+template <MegakernelConfig C>
+constexpr fusion::GridShape shape_of = {Grid<C>::blocks, Grid<C>::warps_per_block};
 } // namespace mk

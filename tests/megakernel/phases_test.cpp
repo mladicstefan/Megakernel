@@ -6,8 +6,8 @@
 #include <gtest/gtest.h>
 
 // The megakernel's declarations for Qwen3-0.6B and Qwen3-4B on the RTX 4070 Ti SUPER: what a
-// step holds and waits for, derived from them, and the proofs on its layer and on layers
-// changed to break one.
+// step holds and waits for, derived from them, the grid it runs on, and the proofs on its layer
+// and on layers changed to break one.
 namespace {
 using mk::fusion::Hazard;
 
@@ -50,14 +50,32 @@ TEST(SharedMemory, GrowsWithTheMembersOfAKvHead) {
     EXPECT_EQ(qwen_shared_bytes(5), 23408u);
 }
 
-TEST(SharedMemory, UpToFourBlocksOfQwenFitAnSm) {
-    for (unsigned blocks = 1; blocks <= 4; ++blocks) {
-        EXPECT_TRUE(mk::fits_shared_memory(blocks, qwen_shared_bytes(blocks),
-                                           Gpu::shared_reserved_per_block, Gpu::shared_per_sm))
-            << blocks << " blocks";
-    }
-    EXPECT_FALSE(mk::fits_shared_memory(5, qwen_shared_bytes(5), Gpu::shared_reserved_per_block,
-                                        Gpu::shared_per_sm));
+TEST(Grid, QwenRunsOneToFourBlocksPerSmOnThe4070TiSuper) {
+    // 4 * (23,280 + 1,024) bytes fit the SM's 102,400, and 5 * (23,408 + 1,024) do not.
+    EXPECT_EQ(mk::Grid<Qwen06>::range.lowest, 1u);
+    EXPECT_EQ(mk::Grid<Qwen06>::range.highest, 4u);
+    EXPECT_EQ(mk::Grid<Qwen06>::range.binds, mk::Limit::SharedPerSm);
+    // The engine's preference, measured there, is inside it: 2 blocks on each of 66 SMs.
+    EXPECT_EQ(mk::Grid<Qwen06>::blocks_per_sm, 2u);
+    EXPECT_EQ(mk::Grid<Qwen06>::blocks, 132u);
+}
+
+// Qwen3-0.6B's configuration with another preference, on G.
+template <unsigned Preferred, class G = Gpu>
+struct Prefers : mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16>, G> {
+    static constexpr unsigned preferred_blocks_per_sm = Preferred;
+};
+struct ThreeSms : Gpu {
+    static constexpr unsigned sms = 3;
+};
+
+TEST(Grid, MovesThePreferenceIntoTheRange) {
+    EXPECT_EQ(mk::Grid<Prefers<9>>::blocks_per_sm, 4u);
+    EXPECT_EQ(mk::Grid<Prefers<0>>::blocks_per_sm, 1u);
+    // On 3 SMs, 8 KV heads take 3 blocks per SM: more than the 2 preferred.
+    using OnThreeSms = mk::Grid<Prefers<2, ThreeSms>>;
+    EXPECT_EQ(OnThreeSms::range.lowest, 3u);
+    EXPECT_EQ(OnThreeSms::blocks_per_sm, 3u);
 }
 
 TEST(SharedMemory, Qwen4BIsPast48KBEvenAtOneBlockPerSm) {

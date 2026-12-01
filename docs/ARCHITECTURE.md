@@ -56,11 +56,11 @@ Each fact gets one owner.
 | `model.hpp` (generated) | The file's numbers: every tensor and every metadata value. | |
 | `Matrix<S>`, `Vector<S>` | A tensor handle whose type is its shape and dtype and whose value is its offset. A kernel reads rows, columns and format from the type. The 28 layers share one instantiation. | P2 |
 | `arch::qwen3` | What the numbers mean: a `DecoderShape` read from `model.hpp`, and two policy types, `QkNorm` and `Rope`. About 20 lines. | P1, P3 |
-| `Rtx4070TiSuper`, `Rtx5070` | The hardware: SM count, CUDA architecture, memory, shared memory per SM, and the megakernel's `blocks_per_sm`, a measurement on that hardware. | P1 |
-| `EngineConfig<Arch, Gpu>` | One of each, plus the KV format, the context length (`MK_N_CTX`, capped by the model's), the row kernel, the reference pass's block size and the barrier's spin limit. `threads` is derived from the model, not chosen. | P7 |
+| `Rtx4070TiSuper`, `Rtx5070` | The hardware, facts only: SM count, CUDA architecture, memory, shared memory per SM and the driver's per-SM limits on threads, blocks and opt-in shared memory. | P1 |
+| `EngineConfig<Arch, Gpu>` | One of each, plus the KV format, the context length (`MK_N_CTX`, capped by the model's), the row kernel, the reference pass's block size, the barrier's spin limit and the preferred blocks per SM (2, measured on the RTX 4070 Ti SUPER with Qwen3-0.6B). `threads` is derived from the model, not chosen. `Grid` (`phases.hpp`) moves the preference into the range of blocks per SM that fit the model on the GPU. | P7 |
 | `platform.hpp` | What holds on every Nvidia GPU, so on no GPU type: the warp size, the full-warp mask and the 48 KB static shared memory limit. One named constant each. | P1 |
 | `Checksum256x4` | The weights' checksum kernel's launch, behind the `ChecksumKernel` concept, with the measurement it comes from. | P7 |
-| `schedule.hpp` | The proofs over plain numbers, with one named assertion per fact: the row split, the attention split, shared memory, device memory. | P5 |
+| `schedule.hpp` | The proofs over plain numbers, with one named assertion per fact: the row split, the attention split, shared memory, device memory. The range of blocks per SM: from one block per KV head up to the first count an SM cannot keep resident (blocks, threads, shared memory) or `rows_of` cannot compute in 32 bits, and the limit that ends it. | P5 |
 | `effects.hpp`, `phases.hpp` | What each phase touches, declared once as effects over buffer types that carry their scope and size. The phase order is proven from them (no hazard between blocks, every buffer written before it is read), and the barrier count, a block's shared memory and the KV cache's bytes per position are derived from them. | P5 |
 | `VerifiedDevice<G>` | The device check, made once, as a type the megakernel requires. | P6 |
 
@@ -72,8 +72,9 @@ What adding things then costs:
 
 - **A second size of the same architecture:** another `MODEL_GGUF`. No code.
 - **Another Nvidia GPU in this machine:** nothing. The configure-time probe reads its SM
-  count, architecture and capacity from the CUDA runtime and generates its type. Its
-  `blocks_per_sm` is a default until someone measures it. The build compiles for its CUDA
+  count, architecture and capacity from the CUDA runtime and generates its type. The
+  megakernel derives the blocks per SM that fit it; the preference within that range was
+  measured on the RTX 4070 Ti SUPER only. The build compiles for its CUDA
   architecture only, and a `static_assert` on `__CUDA_ARCH__` rejects a mismatch.
 - **A GPU that is not in this machine, such as the RTX 5070:** a type in
   `gpu_catalogue.hpp` and its line in `MK_GPU_CATALOGUE`, then `-DMK_GPU=Rtx5070`. Once the
@@ -96,7 +97,7 @@ runs of `forward --megakernel --generate 128`.
 | 0 | **Done.** The gate as a script in the verify skill, with today's numbers: `verify.sh gate`. | every later "same speed" claim |
 | 1 | **Done.** Fix the bugs that give wrong output: the attention merge loads every member's partial, the shared buffer is sized by the widest vector, the row kernel's alignment is asserted, and `--generate` is range-checked. The repros are the verify skill's "Other shapes" recipe and three tests. | correctness on other shapes |
 | 2 | **Done.** The proofs live in `src/megakernel/schedule.hpp`, and `megakernel.cu` asserts each fact with its own message. `tests/megakernel/schedule_test.cpp` feeds every proof failing numbers. | P5 |
-| 3 | **Done.** The GPU type carries its CUDA architecture, its capacity and the megakernel's measured `blocks_per_sm`. `MK_GPU` picks it (by default the GPU in this machine, found at configure time), the build compiles one architecture, a `static_assert` on `__CUDA_ARCH__` rejects another, and `schedule.hpp` proves shared memory, device memory and the context length. `Rtx5070` is a compile-only target. | the hardware axis |
+| 3 | **Done.** The GPU type carries its CUDA architecture and its capacity (the megakernel's `blocks_per_sm` has since left it: a range derived from the model and the GPU, and a preference in `EngineConfig`). `MK_GPU` picks it (by default the GPU in this machine, found at configure time), the build compiles one architecture, a `static_assert` on `__CUDA_ARCH__` rejects another, and `schedule.hpp` proves shared memory, device memory and the context length. `Rtx5070` is a compile-only target. | the hardware axis |
 | 4 | **Done.** `VerifiedDevice<G>` replaces the two copies of the SM check. `Megakernel<C>::make` takes a `VerifiedDevice<C::Gpu>`, which only `VerifiedDevice<G>::check()` makes, so a caller that skips the check does not compile. The upload and the reference pass do not take one: neither depends on the SM count. | P6 |
 | 5 | Typed tensor handles replace the offset tables and the dtype casts. | P2 |
 | 6 | **Done.** The model is a type, `Qwen3` in `src/arch/qwen3.hpp`, behind `ModelSpec`, and `EngineConfig<Model, Gpu>` is the configuration, named for the build as `BuildConfig`. The globals in `forward.hpp` go, `threads` and `n_ctx` are derived from the model, and a model that needs more than a block's 48 KB of static shared memory, such as Qwen3-4B, fails on its own assertion. CMake reads `general.architecture` with the project's reader, through `gguf_architecture`, and a table maps it to the model type. | a second size of the same architecture |

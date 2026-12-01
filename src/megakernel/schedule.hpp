@@ -1,13 +1,15 @@
 #pragma once
 #include "base/host_device.hpp"
+#include "config/gpu_catalogue.hpp"
 #include "config/platform.hpp"
 
+#include <algorithm>
 #include <cstdint>
 
 // The megakernel's row schedule and the proofs that it fits a model, a grid and a GPU. Each
-// proof is a constexpr function over plain numbers, so a host test can feed it failing input,
-// and the megakernel asserts each one with its own message. No model, no GPU type and no CUDA
-// header. nvcc compiles this header: C++20 only.
+// proof is a constexpr function over plain numbers (and, for blocks per SM, a GPU type), so a
+// host test can feed it failing input, and the megakernel asserts each one with its own
+// message. No model and no CUDA header. nvcc compiles this header: C++20 only.
 //
 // A proof the kernel asserts is MK_HOST_DEVICE: nvcc refuses a call to a host function in
 // device code, even inside a static_assert.
@@ -75,6 +77,57 @@ MK_HOST_DEVICE constexpr bool fits_shared_memory(unsigned blocks_per_sm,
                                                  unsigned reserved_per_block,
                                                  unsigned shared_per_sm) {
     return blocks_per_sm * (block_bytes + reserved_per_block) <= shared_per_sm;
+}
+
+// What stops the blocks per SM from going higher.
+enum class Limit : unsigned char {
+    None,         // nothing yet: only while blocks_per_sm_range counts
+    BlocksPerSm,  // the GPU's max_blocks_per_sm
+    ThreadsPerSm, // the GPU's threads_per_sm
+    SharedPerSm,  // the GPU's shared_per_sm, less shared_reserved_per_block for each block
+    Split32Bits,  // rows_of's products for the widest matrix, in 32 bits
+};
+
+// The blocks per SM the megakernel can run with: lowest to highest, both included, and the
+// limit that stops it at highest. Empty when highest is below lowest.
+struct BlocksPerSm {
+    unsigned lowest, highest;
+    Limit    binds;
+
+    constexpr bool empty() const { return highest < lowest; }
+    // preferred, moved into the range. lowest when the range is empty, which Grid refuses.
+    constexpr unsigned clamp(unsigned preferred) const {
+        return std::max(lowest, std::min(preferred, highest));
+    }
+};
+
+// The blocks per SM that run blocks of `threads` on every SM of G, for a model of kv_heads KV
+// heads whose widest matrix has `rows` rows. shared(b) is a block's shared memory when every
+// SM runs b blocks: it is recounted for each b, as a bigger grid gives a KV head more
+// attention members. At the lowest, every KV head has a block. At the highest, one SM keeps
+// that many blocks resident and rows_of's products fit 32 bits; one more breaks `binds`.
+template <GpuSpec G, class SharedBytes>
+constexpr BlocksPerSm blocks_per_sm_range(unsigned threads, unsigned kv_heads, unsigned rows,
+                                          SharedBytes shared) {
+    BlocksPerSm range{1, 0, Limit::None};
+    while (!each_kv_head_has_a_block(G::sms * range.lowest, kv_heads)) {
+        ++range.lowest;
+    }
+    for (unsigned b = 1; range.binds == Limit::None; ++b) {
+        if (b > G::max_blocks_per_sm) {
+            range.binds = Limit::BlocksPerSm;
+        } else if (b * threads > G::threads_per_sm) {
+            range.binds = Limit::ThreadsPerSm;
+        } else if (!fits_shared_memory(b, shared(b), G::shared_reserved_per_block,
+                                       G::shared_per_sm)) {
+            range.binds = Limit::SharedPerSm;
+        } else if (!split_fits_32_bits(rows, G::sms * b * (threads / warp_size))) {
+            range.binds = Limit::Split32Bits;
+        } else {
+            range.highest = b;
+        }
+    }
+    return range;
 }
 
 // Whether the weights and n_ctx positions of state (the KV cache) fit in device_memory. It

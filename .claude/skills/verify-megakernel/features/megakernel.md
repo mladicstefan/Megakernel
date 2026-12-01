@@ -28,9 +28,10 @@ difference per tensor and exits 1 when a limit is exceeded.
   `Megakernel<C>::make` takes the `VerifiedDevice<C::Gpu>` that this check makes
   (`src/weights/verified_device.hpp`), so a caller that skips it does not compile.
 - `mega-capacity`: a configuration the GPU cannot hold fails to build, one message per
-  fact: blocks per SM whose shared memory does not fit on an SM, a KV cache that does not
-  fit in device memory next to the weights, and an `n_ctx` past the model's
-  `context_length`.
+  fact: no blocks per SM that give every KV head a block and fit an SM (one message per
+  limit: blocks, threads or shared memory per SM, or the row split's 32 bits), a KV cache
+  that does not fit in device memory next to the weights, and an `n_ctx` past the model's
+  `context_length`. A preferred blocks per SM outside the range that fits is moved into it.
 - `mega-watchdog`: `megakernel_test` runs 10,000 steps with no hang. The cache holds 4,096
   positions, so the test restarts the sequence at position 0 each time it is full and feeds
   the first token again. Every decode returns a token, and every later pass's tokens equal
@@ -130,16 +131,19 @@ Preconditions:
     a multiple of 16.
 - **Capacity.** In a scratch copy (`git archive HEAD | tar -x -C $S/cap`), make one edit,
   then configure it for Qwen and build `engine`:
-  - `blocks_per_sm = 5` in `Rtx4070TiSuper` (`src/config/gpu_catalogue.hpp`): `static assertion
-    failed with "blocks_per_sm blocks of the megakernel's static shared memory do not fit
-    in the shared memory of one SM: lower the GPU type's blocks_per_sm"`. Five blocks of
-    23,408 bytes plus 1,024 reserved each are 122,160, above 102,400.
+  - `sms = 1` in `Rtx4070TiSuper` (`src/config/gpu_catalogue.hpp`), configured with
+    `-DMK_GPU=Rtx4070TiSuper` so the driver's 66 is not checked: `static assertion failed
+    with "no blocks per SM run the megakernel: the fewest that give every KV head a block do
+    not fit in the shared memory of one SM, the GPU's shared_per_sm"`. Qwen's 8 KV heads
+    need 8 blocks on that SM, and more than 4 do not fit (below). The ctest
+    `grid.names_the_limit_that_leaves_no_blocks_per_sm` checks the same message with g++.
   - `n_ctx = 65536` in `EngineConfig` (`src/config/config.hpp`), in place of the `std::min`:
     `"n_ctx is more positions than the model's context_length: lower n_ctx"`. Qwen's
     `context_length` is 32,768.
   - `n_ctx = 1u << 20`: that message and `"the weights and a KV cache of n_ctx positions do
     not fit in the GPU's device memory: lower n_ctx"`. The cache alone would be 120 GB.
-  Measured on 2026-11-26. `schedule_test` feeds each proof failing numbers.
+  Measured on 2026-11-26, the `sms = 1` case on 2026-12-01 (one error, in `megakernel.cu`).
+  `schedule_test` feeds each proof failing numbers.
 - **GPU.** Configure with `-DMK_GPU=Rtx5070` and build `engine` and `forward`. Both exit 1
   on this machine with `built for the RTX 5070 (48 SMs), this GPU has 66 SMs`, after the
   `file:` line and before the upload.
@@ -172,10 +176,12 @@ Preconditions:
   their way into the cache. A sum in another order can move a value across a rounding
   boundary, which changes one cache entry by one BF16 step. With an F32 cache
   (`EngineConfig::Kv = KvF32`, in a scratch copy) `kqv_out` is at 3.7e-6.
-- The grid is 132 blocks (`Rtx4070TiSuper::blocks_per_sm` is 2, on 66 SMs) of 256 threads
-  for Qwen3-0.6B, and every barrier waits for all of them. The threads come from the model,
-  so `blocks_per_sm` was measured with 256 threads only. 5 or more blocks per SM fail to build: their
-  shared memory does not fit in an SM (see Capacity). `Megakernel::make` still fails with
+- The grid is 132 blocks (`EngineConfig::preferred_blocks_per_sm` is 2, on 66 SMs) of 256
+  threads for Qwen3-0.6B, and every barrier waits for all of them. The threads come from the
+  model, so the preference was measured with 256 threads only. `Grid` (`phases.hpp`) derives
+  1 to 4 blocks per SM for Qwen3-0.6B on this card: five blocks of 23,408 bytes plus 1,024
+  reserved each are 122,160, above the SM's 102,400. A preference outside the range runs at
+  its nearer end (see Capacity for an empty range). `Megakernel::make` still fails with
   `the GPU cannot keep the whole grid resident` if the device cannot run that many blocks
   per SM at once, and with `its static shared memory is not the sum of the Block buffers its
   phases declare in phases.hpp` if a `__shared__` buffer was added without declaring it. A barrier

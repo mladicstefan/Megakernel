@@ -41,7 +41,9 @@ The engine takes and prints token IDs. It has no tokenizer yet.
 The build is for the GPU in the machine that configures it. At every configure a probe asks
 the CUDA runtime for device 0, and CUDA compiles for that card's architecture alone. The RTX
 4070 Ti SUPER and the RTX 5070 are types in `src/config/gpu_catalogue.hpp`; any other Nvidia
-card gets a type generated from what the driver reports, with an unmeasured `blocks_per_sm`.
+card gets a type generated from what the driver reports. A GPU type holds the card's facts only:
+the megakernel derives the range of blocks per SM that fit the model on that card, and runs
+the build's preference (2, measured on the RTX 4070 Ti SUPER) moved into it.
 `-DMK_GPU=Rtx5070` builds for a card that is not in the machine, and `-DMK_GPU=detected`
 forces the generated type. `-DMK_N_CTX=<n>` (default 4096) caps the positions the KV
 cache holds.
@@ -93,7 +95,7 @@ constant in `src/config/platform.hpp`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/config-dark.svg">
-  <img src="docs/img/config.svg" alt="EngineConfig&lt;Model, Gpu&gt; has eight members; four are types checked by a concept, n_ctx is MK_N_CTX capped by the model's context length, threads derive from the model, the reference block size and the barrier's spin limit are values, and the grid derives from the GPU type's SM count and blocks per SM.">
+  <img src="docs/img/config.svg" alt="EngineConfig&lt;Model, Gpu&gt; has nine members; four are types checked by a concept, n_ctx is MK_N_CTX capped by the model's context length, threads derive from the model, the reference block size, the barrier's spin limit and the preferred blocks per SM are values, and the grid moves that preference into the range of blocks per SM the model and the GPU allow.">
 </picture>
 
 To swap a component, name another type in the struct. A grid that cannot run the model
@@ -173,7 +175,7 @@ The output matrix already runs at the memory limit. The layers are 11% above it.
 |---|---|
 | Another qwen3 model | A model is a type, `Qwen3`, behind the `ModelSpec` concept, and another size is another `-DMODEL_GGUF`. Checked on crafted shapes; no second real model has run. Qwen3-4B does not fit the megakernel's static shared memory. |
 | Another model architecture | The decoders are written for the qwen3 graph only. A second architecture is a second model type and a row in CMake's table, plus its own Q/K norm and RoPE. |
-| Another GPU | A GPU is one type. The build finds the installed one, or `-DMK_GPU` names one. `Rtx5070` compiles for sm_120. It has not been run, and its capacity comes from the specification. A card with no type in the catalogue builds with a generated one whose `blocks_per_sm` is not measured. |
+| Another GPU | A GPU is one type. The build finds the installed one, or `-DMK_GPU` names one. `Rtx5070` compiles for sm_120. It has not been run, and its capacity comes from the specification. A card with no type in the catalogue builds with a generated one. Its blocks per SM are derived from the driver's limits; the preference within that range was measured on the RTX 4070 Ti SUPER only. |
 | KV cache below 16 bits | Would be a new format type. None exists. |
 | One launch for many tokens | Still one launch per token. |
 | Text in, text out | No tokenizer yet. |

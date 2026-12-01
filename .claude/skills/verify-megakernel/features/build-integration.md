@@ -35,7 +35,9 @@ exactly the steps they affect.
   architectures: 89`, and every `.cu` file compiles for that architecture alone. The header
   then holds `static_assert`s of the catalogue type's numbers against the driver's.
   `-DMK_GPU=detected` selects `DetectedGpu`, a type the header defines from the driver's
-  numbers (`blocks_per_sm` unmeasured), and builds the same megakernel instructions.
+  numbers (facts only, no blocks per SM), and builds the same megakernel instructions: the
+  megakernel derives the same grid from those facts, 1 to 4 blocks per SM that fit, 2
+  preferred, 132 blocks of 256 threads.
   `-DMK_GPU=Rtx5070` asks no device and prints `120`. An unknown `MK_GPU`, or `detect`
   with no usable device (`CUDA_VISIBLE_DEVICES=`), stops the configure with one message
   that names `-DMK_GPU=<type>` and lists the catalogue. A rejected `MK_GPU` that starts

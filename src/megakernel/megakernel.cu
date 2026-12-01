@@ -473,7 +473,7 @@ __device__ void run_layer(const Step<C>& s, MegaSync<C>* sync, unsigned& arrived
 // One decode step. out is the trace the phases write, in the trace they read: the same one
 // in a normal step. The launch bounds make the compiler fit the grid's blocks on one SM.
 template <MegakernelConfig C>
-__global__ void __launch_bounds__(C::threads, C::Gpu::blocks_per_sm)
+__global__ void __launch_bounds__(C::threads, Grid<C>::blocks_per_sm)
 megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename C::Model>* in,
            typename C::Kv::Bits* k_cache, typename C::Kv::Bits* v_cache, const float* rope,
            AttnPartial<C>* partials, MegaSync<C>* sync, unsigned token, unsigned pos,
@@ -489,17 +489,14 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     static_assert(whole_steps(M::n_ff, C::RowKernel::step),
                   "the row kernel's step does not divide n_ff, the width of down: choose a row "
                   "kernel with a smaller step");
-    static_assert(each_kv_head_has_a_block(Grid<C>::blocks, M::n_head_kv),
-                  "the grid has fewer blocks than the model has KV heads: raise blocks_per_sm");
+    // Grid<C> proves that every KV head has a block, that its blocks fit an SM and that
+    // rows_of's products fit 32 bits, for any blocks per SM in its range.
     static_assert(M::head_dim % warp_size == 0,
                   "head_dim is not a multiple of the warp size: attention gives each lane of a "
                   "warp head_dim / warp size of a head's dimensions");
     static_assert(one_thread_per_group_dimension(Grid<C>::threads, kGroup<C>, M::head_dim),
                   "attention needs one thread per dimension of each query head of a group: set "
                   "threads to n_head / n_head_kv * head_dim");
-    static_assert(split_fits_32_bits(M::n_vocab, Grid<C>::warps),
-                  "warps * n_vocab does not fit in 32 bits, which rows_of computes in: lower "
-                  "blocks_per_sm");
     static_assert(partitions(rows_of, kQ<C>, Grid<C>::warps) &&
                       partitions(rows_of, kKvPerPos<C>, Grid<C>::warps) &&
                       partitions(rows_of, M::n_embd, Grid<C>::warps) &&
@@ -514,12 +511,6 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
                   "the megakernel's static shared memory for this model is more than the 48 KB "
                   "CUDA gives a block: its widest vector or its threads (n_head / n_head_kv * "
                   "head_dim) are too many for this kernel");
-    // Past 48 KB no blocks_per_sm helps, and the assertion above says so alone.
-    static_assert(!fits_static_shared_memory(kSharedBytes<C>) ||
-                      fits_shared_memory(C::Gpu::blocks_per_sm, kSharedBytes<C>,
-                                         C::Gpu::shared_reserved_per_block, C::Gpu::shared_per_sm),
-                  "blocks_per_sm blocks of the megakernel's static shared memory do not fit in "
-                  "the shared memory of one SM: lower the GPU type's blocks_per_sm");
     // shortcut: counts the weights and the State buffers (the KV cache) only, not the traces,
     // the RoPE table or what the driver and other processes hold; count them when a build
     // comes within 1 GB.
@@ -652,7 +643,7 @@ Megakernel<C>::make(const VerifiedDevice<typename C::Gpu>&) {
     int resident = 0;
     MK_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, megakernel<C>,
                                                          static_cast<int>(C::threads), 0));
-    if (resident < static_cast<int>(C::Gpu::blocks_per_sm)) {
+    if (resident < static_cast<int>(Grid<C>::blocks_per_sm)) {
         return CudaError{"megakernel", "the GPU cannot keep the whole grid resident"};
     }
     // The shared memory proof sums the Block buffers the phases declare. A __shared__ array

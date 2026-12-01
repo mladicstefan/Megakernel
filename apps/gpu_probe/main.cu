@@ -24,9 +24,6 @@ struct Entry {
 constexpr Entry catalogue[] = {MK_GPU_CATALOGUE(MK_ENTRY)};
 #undef MK_ENTRY
 
-// The only GPU measured: what an unknown card gets until someone measures it.
-constexpr unsigned unmeasured_blocks_per_sm = 2;
-
 std::string catalogue_types() {
     std::string out;
     for (const Entry& e : catalogue) {
@@ -195,8 +192,6 @@ int main(int argc, char** argv) {
         header += "    static constexpr unsigned      threads_per_sm            = " + std::to_string(threads_per_sm) + ";\n";
         header += "    static constexpr unsigned      max_blocks_per_sm         = " + std::to_string(max_blocks_per_sm) + ";\n";
         header += "    static constexpr unsigned      max_dynamic_shared_bytes  = " + std::to_string(optin) + ";\n";
-        header += "    // Unmeasured: the RTX 4070 Ti SUPER's. Measure it on this card before trusting it.\n";
-        header += "    static constexpr unsigned      blocks_per_sm             = " + std::to_string(unmeasured_blocks_per_sm) + ";\n";
         header += "};\nstatic_assert(GpuSpec<DetectedGpu>);\n";
     }
     header += "}\n";
