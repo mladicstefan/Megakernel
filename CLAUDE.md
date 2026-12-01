@@ -51,7 +51,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `apps/forward/main.cpp`: the `forward` CLI, which decodes token IDs with the megakernel
   or the reference pass, checks the first against the second, and the second against a
   llama.cpp dump. `apps/gguf_architecture/main.cpp`: prints a GGUF's
-  `general.architecture`; CMake runs it at configure time. `apps/gpu_probe/main.cu`: asks the
+  `general.architecture`, or with `--header-hash` the header hash that keys test fixtures;
+  CMake runs it at configure time. `apps/gpu_probe/main.cu`: asks the
   CUDA runtime for the GPU and writes `build_gpu.hpp`; CMake runs it at configure time.
 - `tools/reference/`: the llama.cpp harness that makes the dumps (its own CMake project).
 - `tests/`: `gguf/reader_test.cpp` and `gguf/emitter_test.cpp` (one gtest binary,
@@ -66,7 +67,10 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
   a model with a forward pass and a GPU); `smoke_test.cpp`.
 - `tests/data/`: `toy.gguf` (384 bytes, the main fixture), `make_test_gguf.py`, and a uv
-  venv with gguf-py (`tests/data/.venv/bin/python -I`).
+  venv with gguf-py (`tests/data/.venv/bin/python -I`). `prompts/<id>/`: the prompts every
+  model decodes. `models/<name>/`: what one model file is expected to produce, keyed by its
+  header hash in `header_hash.txt` (`models/README.md`). A model with no set still gets
+  every test that needs no stored value; no test's source or `CMakeLists.txt` holds one.
 - `models/`: real models, gitignored, may be missing. Tests that need one skip.
 - `build/generated/`: headers gguf2hpp writes (`toy.hpp`, `qwen.hpp` if the model exists,
   `model.hpp` for the engine), and `build_gpu.hpp`, which `gpu_probe` writes.

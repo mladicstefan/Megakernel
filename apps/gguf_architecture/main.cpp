@@ -10,15 +10,17 @@ void report(const char* path, gguf::Error e) {
 }
 } // namespace
 
-// gguf_architecture <in.gguf>: prints the file's general.architecture, or nothing when it has
-// none. CMake runs it at configure time to pick the model type, so the build reads the
-// untrusted file through the same reader as gguf2hpp.
+// gguf_architecture [--header-hash] <in.gguf>: prints the file's general.architecture, or
+// nothing when it has none; with --header-hash, the header hash model.hpp would carry. CMake
+// runs it at configure time to pick the model type and its test fixtures, so the build reads
+// the untrusted file through the same reader as gguf2hpp.
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::println(stderr, "usage: gguf_architecture <in.gguf>");
+    const bool header_hash = argc == 3 && std::string_view{argv[1]} == "--header-hash";
+    if (argc != 2 && !header_hash) {
+        std::println(stderr, "usage: gguf_architecture [--header-hash] <in.gguf>");
         return 2;
     }
-    const char* in   = argv[1];
+    const char* in   = argv[argc - 1];
     const auto  file = gguf::MappedFile::open(in);
     if (!file) {
         report(in, file.error());
@@ -28,6 +30,10 @@ int main(int argc, char** argv) {
     if (!model) {
         report(in, model.error());
         return 1;
+    }
+    if (header_hash) {
+        std::print("{:#018x}", model->hash); // as the engine prints it
+        return 0;
     }
     for (const gguf::KeyValue& kv : model->metadata) {
         if (kv.key == "general.architecture") {

@@ -8,8 +8,14 @@ exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
 
 ## Sub-features
 
-- `fwd-greedy`: for `tests/data/reference/planets/tokens.txt`, the `generated:` line equals
-  `tests/data/reference/planets/greedy.txt`, which is llama.cpp's greedy output.
+- `fwd-greedy`: for `tests/data/prompts/planets/tokens.txt`, the `generated:` line equals
+  `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/greedy.txt`, which is llama.cpp's greedy
+  output.
+- `fwd-fixtures`: the tests that read stored values (`engine.generates_the_reference_tokens`,
+  `forward.*`) are registered only when a set in `tests/data/models/` names the configured
+  file's header hash, behind `fixtures.belong_to_the_model`. The configure prints
+  `Test fixtures for this model: <dir>` or `No test fixtures name header hash 0x...`; any
+  other model with a decoder still gets every other test.
 - `fwd-compare`: `--compare <dump>` decodes in exact arithmetic and compares as it runs: 20
   tensor names for the 14 prompt positions, and the logits for all 45 positions. Limits:
   rel L2 5e-2, 1-cosine 1e-3, KL 1e-3 nats, and equal top-1 tokens.
@@ -30,12 +36,13 @@ exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
 ## How to get to it (user POV)
 
 - Configure with `-DMODEL_GGUF=$PWD/models/Qwen_Qwen3-0.6B-bf16.gguf` and build. Run
-  `<dir>/forward tests/data/reference/planets/tokens.txt`.
+  `<dir>/forward tests/data/prompts/planets/tokens.txt`.
 - `--generate <n>` sets how many tokens to generate (default 32). `--model <gguf>` loads
   another path; it must be the file the build was configured with.
 - For `--compare`, first run `tools/reference/run.sh`. The dump is then in
-  `~/.cache/megakernel/reference/b12200/planets`.
-- With the dump present at configure time, ctest runs both comparisons as
+  `~/.cache/megakernel/reference/b12200/Qwen_Qwen3-0.6B-bf16/planets`.
+- With the model's fixture set and its dump present at configure time, ctest runs both
+  comparisons as
   `forward.each_op_matches_llama` and `forward.exact_stays_close_to_llama`.
 
 ## Driving it with verify.sh
@@ -47,16 +54,17 @@ Preconditions:
   [reference-dumps.md](./reference-dumps.md)). Without it, report `fwd-compare` and
   `fwd-per-op` as skipped.
 - `S=${TMPDIR:-/tmp}/megakernel-verify/<id>`, `EV=build/verify-evidence/<id>`,
-  `R=~/.cache/megakernel/reference/b12200/planets`,
-  `P=tests/data/reference/planets` and `F=$S/engine-build/forward`.
+  `R=~/.cache/megakernel/reference/b12200/Qwen_Qwen3-0.6B-bf16/planets`,
+  `P=tests/data/prompts/planets`, `G=tests/data/models/Qwen_Qwen3-0.6B-bf16/planets` and
+  `F=$S/engine-build/forward`.
 
 - **Build.** Run `RUN_ID=<id> $V engine models/Qwen_Qwen3-0.6B-bf16.gguf`, then
   `cmake --build $S/engine-build -j --target forward > $EV/forward.build.log 2>&1`. Expect
   exit 0 and no `warning` in the log. `engine.configure.log` has
   `MODEL_GGUF architecture: 'qwen3'`.
 - **Greedy.** Run `$F $P/tokens.txt > $EV/greedy.stdout; echo exit=$?`. Expect `exit=0`
-  and a `generated:` line whose list equals `$P/greedy.txt`:
-  `diff <(sed -n 's/^generated: //p' $EV/greedy.stdout) $P/greedy.txt` prints nothing.
+  and a `generated:` line whose list equals `$G/greedy.txt`:
+  `diff <(sed -n 's/^generated: //p' $EV/greedy.stdout) $G/greedy.txt` prints nothing.
 - **Compare as it runs.** Run `$F --compare $R $P/tokens.txt > $EV/compare.stdout; echo
   exit=$?`. Expect `exit=0`, 20 table rows, `top-1 agrees at 45 of 45 positions`, and
   `result: within tolerance`. Measured worst values, with the engine's BF16 cache: rel L2

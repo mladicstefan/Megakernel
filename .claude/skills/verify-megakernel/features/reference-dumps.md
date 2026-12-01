@@ -3,7 +3,8 @@
 A user runs `tools/reference/run.sh` and gets llama.cpp's per-layer intermediate tensors
 and logits for a committed prompt, one `llama_decode` call per token, as F32 `.bin` files
 with a `manifest.json`. The script builds llama.cpp at a pinned tag on first use, checks
-every file against the checksums committed in `tests/data/reference/<prompt-id>/`, and
+every file against the checksums committed in the model's fixture set,
+`tests/data/models/<model>/<prompt-id>/` (`<model>` is the GGUF's name without `.gguf`), and
 checks that the dump's greedy chain equals `llama-simple`'s output. Phases C and E compare
 their tensors with these files.
 
@@ -28,13 +29,16 @@ their tensors with these files.
 
 - From the repo root, run `tools/reference/run.sh` (prompt `planets`) or
   `tools/reference/run.sh <prompt-id>`. It needs network access the first time only.
-- The dump lands in `~/.cache/megakernel/reference/b12200/<prompt-id>/`:
+- The dump lands in `~/.cache/megakernel/reference/b12200/<model>/<prompt-id>/`:
   `pos<PPP>/blk<LL>.<name>.bin`, `pos<PPP>/<name>.bin` for the global tensors, and
   `manifest.json`.
 - `MODEL=<file>` overrides the GGUF. The default is `models/Qwen_Qwen3-0.6B-bf16.gguf`
   in the main checkout, so it works from a worktree too.
 - `run.sh <prompt-id> --update` rewrites `tokens.txt`, `manifest.json` and `greedy.txt`.
-  To add a prompt, create `tests/data/reference/<id>/prompt.txt` and run with `--update`.
+  To add a prompt, create `tests/data/prompts/<id>/prompt.txt` and run with `--update`.
+  For a model with no fixture set, `--update` creates it; the build then finds it once its
+  `header_hash.txt` holds what `gguf_architecture --header-hash <gguf>` prints (`run.sh`
+  says so in a `note:` line). Without `--update` such a model is one `error:` line.
 
 ## Driving it with verify.sh
 
@@ -61,12 +65,14 @@ Preconditions:
     `[25, 362, 8, 43562`
   - `greedy: match greedy.txt (32 tokens), same text: : A) Mercury, Venus, Earth, ...`
   - `dump dir: ... (70M)`
-- **Rerun is identical.** Copy `~/.cache/megakernel/reference/b12200/planets/manifest.json`
-  to `$E/manifest.1.json`, run `run.sh` again, and `cmp` the new manifest with it. Expect
-  no output.
+- **Rerun is identical.** Copy
+  `~/.cache/megakernel/reference/b12200/Qwen_Qwen3-0.6B-bf16/planets/manifest.json` to
+  `$E/manifest.1.json`, run `run.sh` again, and `cmp` the new manifest with it. Expect no
+  output.
 - **The check catches a change.** Copy the dump directory to `$S/mut`, overwrite one byte
   of `$S/mut/pos005/blk13.Kcur_rope.bin` with `dd ... conv=notrunc`, and run
-  `python3 -I tools/reference/check.py $S/mut tests/data/reference/planets/manifest.json`.
+  `python3 -I tools/reference/check.py $S/mut
+  tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/manifest.json`.
   Expect exit 1 and `checksums: 1 of 6737 tensors differ`. Never mutate the cache dump
   itself.
 

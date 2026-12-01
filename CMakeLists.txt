@@ -299,31 +299,27 @@ if(MODEL_GGUF)
   gtest_discover_tests(weights_test)
 endif()
 
-# The megakernel against the reference pass, phase by phase. Needs the model and a GPU.
+# The megakernel against the reference pass, phase by phase. Needs the model and a GPU, and no
+# stored value: every model with a decoder gets these.
 if(TARGET forward)
-  # The engine itself generates llama.cpp's first tokens for the committed prompt.
-  add_test(NAME engine.generates_the_reference_tokens
-    COMMAND engine --tokens ${CMAKE_SOURCE_DIR}/tests/data/reference/planets/tokens.txt --generate 8)
-  set_tests_properties(engine.generates_the_reference_tokens PROPERTIES
-    PASS_REGULAR_EXPRESSION "generated: \\[25, 362, 8, 43562, 11, 48976, 11, 9237\\]")
+  # shortcut: Qwen's token IDs for the planets prompt, so a vocabulary must hold 32876 IDs;
+  # give each tokenizer its own prompt when a decoder's model has a smaller one.
+  set(planets_tokens ${CMAKE_SOURCE_DIR}/tests/data/prompts/planets/tokens.txt)
   # A count whose positions wrap in size_t is refused, and one past SIZE_MAX does not parse.
   add_test(NAME engine.refuses_a_count_that_wraps
-    COMMAND engine --tokens ${CMAKE_SOURCE_DIR}/tests/data/reference/planets/tokens.txt
-            --generate 18446744073709551613)
+    COMMAND engine --tokens ${planets_tokens} --generate 18446744073709551613)
   set_tests_properties(engine.refuses_a_count_that_wraps PROPERTIES PASS_REGULAR_EXPRESSION
     "positions are more than the [0-9]+ this build's KV cache holds")
   add_test(NAME engine.refuses_a_count_past_size_max
-    COMMAND engine --tokens ${CMAKE_SOURCE_DIR}/tests/data/reference/planets/tokens.txt
-            --generate 99999999999999999999999)
+    COMMAND engine --tokens ${planets_tokens} --generate 99999999999999999999999)
   set_tests_properties(engine.refuses_a_count_past_size_max PROPERTIES PASS_REGULAR_EXPRESSION
     "^usage: engine")
   add_test(NAME megakernel.each_phase_matches_reference
-    COMMAND forward --megakernel --check ${CMAKE_SOURCE_DIR}/tests/data/reference/planets/tokens.txt)
+    COMMAND forward --megakernel --check ${planets_tokens})
   # Enough positions for an attention warp to sum more than one: with the default grid, any
   # count above 128.
   add_test(NAME megakernel.matches_reference_at_333_positions
-    COMMAND forward --megakernel --check --generate 320
-            ${CMAKE_SOURCE_DIR}/tests/data/reference/planets/tokens.txt)
+    COMMAND forward --megakernel --check --generate 320 ${planets_tokens})
   # 10,000 megakernel steps. A hang fails at the timeout instead of blocking the suite.
   add_executable(megakernel_test tests/megakernel/watchdog_test.cpp)
   target_link_libraries(megakernel_test PRIVATE forward_pass gguf_header GTest::gtest_main
@@ -335,9 +331,55 @@ if(TARGET forward)
   gtest_discover_tests(megakernel_test PROPERTIES TIMEOUT 120)
 endif()
 
-# The forward pass against llama.cpp's dump of the committed prompt. The dump is not in the
-# repo: tools/reference/run.sh writes it to a cache, and without it there is no test.
+# What one model file is expected to produce: a fixture set, tests/data/models/<name>/, whose
+# header_hash.txt names the file by the header hash model.hpp carries and every run checks.
+# The tests that read stored values exist only for a model that has one.
 if(TARGET forward)
+  execute_process(COMMAND ${arch_probe} --header-hash ${MODEL_GGUF}
+    OUTPUT_VARIABLE model_hash COMMAND_ERROR_IS_FATAL ANY)
+  set(fixtures "")
+  file(GLOB fixture_keys CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/data/models/*/header_hash.txt)
+  foreach(key ${fixture_keys})
+    file(STRINGS ${key} key_hash)
+    string(LENGTH "${key_hash}" key_length)
+    # Checked, so that a mistyped key is an error and not a fixture set no build ever finds.
+    if(NOT key_hash MATCHES "^0x[0-9a-f]+$" OR NOT key_length EQUAL 18)
+      message(FATAL_ERROR "${key}: not a header hash, 0x and 16 lowercase hex digits")
+    endif()
+    if(key_hash STREQUAL model_hash)
+      if(fixtures)
+        message(FATAL_ERROR "${key} and ${fixtures}: two fixture sets name ${model_hash}")
+      endif()
+      get_filename_component(fixtures ${key} DIRECTORY)
+      set(fixtures_hash ${key_hash})
+    endif()
+  endforeach()
+  if(NOT fixtures)
+    message(STATUS "No test fixtures name header hash ${model_hash}: the tests that compare "
+      "with this model's stored values are not added (tests/data/models/README.md)")
+  endif()
+endif()
+
+if(fixtures)
+  message(STATUS "Test fixtures for this model: ${fixtures}")
+  # The engine prints the header hash it was built for and stops at the device check. A
+  # fixture set bound to another model fails here, by name, and no test reads its values.
+  add_test(NAME fixtures.belong_to_the_model COMMAND engine)
+  set_tests_properties(fixtures.belong_to_the_model PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES="
+    PASS_REGULAR_EXPRESSION "header hash ${fixtures_hash}\\)" FIXTURES_SETUP model_fixtures)
+
+  # The engine itself generates llama.cpp's first tokens for the committed prompt.
+  file(READ ${fixtures}/planets/greedy.txt greedy)
+  string(REGEX MATCHALL "[0-9]+" greedy "${greedy}")
+  list(SUBLIST greedy 0 8 greedy)
+  list(JOIN greedy ", " greedy)
+  add_test(NAME engine.generates_the_reference_tokens
+    COMMAND engine --tokens ${planets_tokens} --generate 8)
+  set_tests_properties(engine.generates_the_reference_tokens PROPERTIES
+    PASS_REGULAR_EXPRESSION "generated: \\[${greedy}\\]" FIXTURES_REQUIRED model_fixtures)
+
+  # The forward pass against llama.cpp's dump of the committed prompt. The dump is not in the
+  # repo: tools/reference/run.sh writes it to a cache, and without it there is no test.
   file(STRINGS ${CMAKE_SOURCE_DIR}/tools/reference/build.sh llama_tag REGEX "^LLAMA_TAG=")
   string(REPLACE "LLAMA_TAG=" "" llama_tag "${llama_tag}")
   if(DEFINED ENV{XDG_CACHE_HOME})
@@ -345,13 +387,15 @@ if(TARGET forward)
   else()
     set(cache_home $ENV{HOME}/.cache)
   endif()
-  set(REFERENCE_DUMP ${cache_home}/megakernel/reference/${llama_tag}/planets)
-  set(planets ${CMAKE_SOURCE_DIR}/tests/data/reference/planets)
+  get_filename_component(fixtures_name ${fixtures} NAME)
+  set(REFERENCE_DUMP ${cache_home}/megakernel/reference/${llama_tag}/${fixtures_name}/planets)
   if(EXISTS ${REFERENCE_DUMP}/manifest.json)
     add_test(NAME forward.each_op_matches_llama
-      COMMAND forward --compare ${REFERENCE_DUMP} --per-op ${planets}/tokens.txt)
+      COMMAND forward --compare ${REFERENCE_DUMP} --per-op ${planets_tokens})
     add_test(NAME forward.exact_stays_close_to_llama
-      COMMAND forward --compare ${REFERENCE_DUMP} ${planets}/tokens.txt)
+      COMMAND forward --compare ${REFERENCE_DUMP} ${planets_tokens})
+    set_tests_properties(forward.each_op_matches_llama forward.exact_stays_close_to_llama
+      PROPERTIES FIXTURES_REQUIRED model_fixtures)
   else()
     message(STATUS "No llama.cpp dump at ${REFERENCE_DUMP}: the forward tests are not added")
   endif()
@@ -364,6 +408,11 @@ set(QWEN_GGUF ${CMAKE_SOURCE_DIR}/models/Qwen_Qwen3-0.6B-bf16.gguf)
 # output it matches with a newline.
 add_test(NAME gguf_architecture.prints_toy COMMAND gguf_architecture ${TOY_GGUF})
 set_tests_properties(gguf_architecture.prints_toy PROPERTIES PASS_REGULAR_EXPRESSION "^toy\n?$")
+# With --header-hash it prints the hash gguf2hpp writes to toy.hpp, which keys test fixtures.
+add_test(NAME gguf_architecture.prints_the_header_hash
+  COMMAND gguf_architecture --header-hash ${TOY_GGUF})
+set_tests_properties(gguf_architecture.prints_the_header_hash PROPERTIES
+  PASS_REGULAR_EXPRESSION "^0x2a6d1ca21af41e12\n?$")
 
 # A GPU named with MK_GPU is not asked about; a name it does not know, or no device, is one
 # message that names -DMK_GPU=<type> and lists the catalogue.

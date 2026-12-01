@@ -69,8 +69,8 @@ target has to settle.
     `ffn_up`, `ffn_swiglu`, `ffn_out` and `l_out`. It also dumps `embd`, `result_norm` and
     the logits, and the logits alone for the generated positions.
   - `tools/reference/run.sh` writes the dump to
-    `~/.cache/megakernel/reference/b12200/<prompt-id>/` and checks it against
-    `tests/data/reference/<prompt-id>/`.
+    `~/.cache/megakernel/reference/b12200/<model>/<prompt-id>/` and checks it against
+    the model's fixture set, `tests/data/models/<model>/<prompt-id>/`.
 - **Proof (measured, 2026-11-25, prompt `planets`, 14 tokens):**
   - Two runs gave byte-identical `manifest.json` and identical sha256 for all 6737 files.
   - The 32 greedy tokens equal `llama-simple -n 32`'s output, re-tokenized, and decode to
