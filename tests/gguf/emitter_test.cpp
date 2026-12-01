@@ -67,6 +67,21 @@ static_assert(mk::present(model::tensors[0]) && model::tensors[0].offset == 0u);
 // "call to non-'constexpr' function 'void mk::tensor_name_not_found()'":
 // static_assert(mk::find(model::tensors, "nope").offset == 0u);
 
+// arch/qwen3.hpp's output matrix is output.weight when the file has it and token_embd.weight
+// when it does not (tied output weights); with neither, find fails the compile as above.
+constexpr mk::Tensor named(std::string_view name) {
+    mk::Tensor t{};
+    t.name = name;
+    return t;
+}
+constexpr std::array untied{named("token_embd.weight"), named("output.weight")};
+constexpr std::array tied{named("token_embd.weight")};
+constexpr std::array neither{named("output_norm.weight")};
+static_assert(mk::has(untied, "output.weight") && mk::has(untied, "token_embd.weight"));
+static_assert(!mk::has(tied, "output.weight") && mk::has(tied, "token_embd.weight"));
+static_assert(!mk::has(neither, "output.weight") && !mk::has(neither, "token_embd.weight"));
+static_assert(!mk::has(std::array<mk::Tensor, 0>{}, "output.weight"));
+
 // The real model, when it was there at configure time (see CMakeLists.txt): toy.gguf has no
 // layers. Wrapped in a namespace because its model:: would collide with toy's; that works only
 // while every header it includes was already included above.

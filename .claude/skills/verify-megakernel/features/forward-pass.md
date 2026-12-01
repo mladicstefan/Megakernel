@@ -130,6 +130,12 @@ Preconditions:
 - The ctest entries are added only when the dump exists at configure time. After creating
   the dump, rerun `cmake`.
 - A model whose matrices are not BF16, or whose norm weights are not F32, fails a
-  `static_assert` in `src/arch/qwen3.hpp`.
+  `static_assert` in `src/arch/qwen3.hpp`; for the embedding, the output matrix and the
+  output norm the message names the tensor (a Q8_0 file stops at `token_embd.weight is not a
+  BF16 matrix {n_embd, n_vocab}`).
+- A file with tied output weights has no `output.weight`; `Qwen3::output` is then
+  `token_embd.weight`, chosen at compile time. Measured on 2026-12-01: a copy of the BF16
+  file without `output.weight` (the two held the same bytes) passes ctest and generates the
+  same 8 tokens for `planets`.
 - The KV cache holds 4,096 positions, or the model's `context_length` if that is fewer:
   `EngineConfig<Model, Gpu>::n_ctx`. The 4,096 is CMake's `MK_N_CTX`. The `positions are more than the <n>` errors print it.
