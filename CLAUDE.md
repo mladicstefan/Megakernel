@@ -27,8 +27,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   names; only a build with a decoder has them), `model_spec.hpp` (`ModelSpec`, what a
   decoder needs from a model, and `ModelMatrices`, its matrices as typed handles: its layers
   as `LayerRuns`, runs of consecutive layers of one kind, a kind being a type that names a
-  layer's matrices in the formats its tensors have; `run_lengths` finds the runs and
-  `for_each_layer` visits each layer with its kind),
+  layer's `Phases` and its `Matrices`, a tuple of handles in the formats its tensors have;
+  `run_lengths` finds the runs and `for_each_layer` visits each layer with its kind),
   `gpu_catalogue.hpp` (GPUs as types: who each is,
   what it holds, the driver's per-SM limits, and its prices, each a `Rate` with its `Source`,
   unmeasured where nobody measured; the rule that matches a driver's name to one),
@@ -45,7 +45,7 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/arch/`: one header per architecture, named for its `general.architecture`, which
   defines the model type, every member read from `model.hpp`, and names it `ArchModel`:
   `qwen3.hpp` (`Qwen3`, whose kind of layer is `Qwen3::Block<dtypes>`, each layer's from its
-  own tensors).
+  own tensors, which names `LayerPhases` and its seven matrices).
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
 - `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step, qwen3 only),
@@ -54,8 +54,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
   minimum; a launch's barriers, a block's threads, shared memory, state bytes and traffic,
   derived from the effects), `phases.hpp` (the megakernel's buffers, its phases' effects,
-  matrices and threads, and a decode step's schedule, one run of a kind's layer for each run
-  of the model: the one description of what each phase touches; `megakernel.cu` defines what
+  matrices and threads, the phase lists kinds name, and a decode step's schedule, one run of
+  a kind's phases for each run of the model: the one description of what each phase touches;
+  `megakernel.cu` defines what
   each runs, out of line per kind when a model has more than one; and `Grid`, the threads
   every phase accepts and the configuration's preferred blocks per SM moved into the range
   that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,

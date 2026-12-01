@@ -15,9 +15,11 @@ namespace {
 // RoPE rotates element i with i + kHalf.
 template <ModelSpec M>
 constexpr unsigned kHalf = M::head_dim / 2;
-// Cache entries per layer and position.
+// Cache entries per layer and position, and per layer.
 template <ModelSpec M>
 constexpr std::size_t kKvPerPos = std::size_t{M::n_head_kv} * M::head_dim;
+template <DecoderConfig C>
+constexpr std::size_t kKvPerLayer = std::size_t{C::n_ctx} * kKvPerPos<typename C::Model>;
 
 // The blocks that give each of `threads` elements a thread, in blocks of C::reference_threads.
 template <DecoderConfig C>
@@ -244,10 +246,9 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
     assert(d.n_past < C::n_ctx);
     using Kv = typename C::Kv;
     using M  = typename C::Model;
-    constexpr std::size_t kKvPerLayer = std::size_t{C::n_ctx} * kKvPerPos<M>;
-    constexpr unsigned    kThreads    = C::reference_threads;
-    const Weights         w           = d.weights;
-    const unsigned        n_kv        = d.n_past + 1; // attention sees this position too
+    constexpr unsigned kThreads = C::reference_threads;
+    const Weights      w        = d.weights;
+    const unsigned     n_kv     = d.n_past + 1; // attention sees this position too
     // t and in point at device memory: the host only forms addresses in them.
     Trace<M>* const    t    = d.trace.get();
     const float* const rope = d.rope.get() + std::size_t{d.n_past} * M::head_dim;
@@ -260,8 +261,8 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
         const auto&                L       = M::layers[l];
         LayerTrace<M>* const       a       = &t->layers[l];
         const LayerTrace<M>* const i       = &in->layers[l];
-        typename Kv::Bits* const   k_cache = d.k_cache.get() + l * kKvPerLayer;
-        typename Kv::Bits* const   v_cache = d.v_cache.get() + l * kKvPerLayer;
+        typename Kv::Bits* const   k_cache = d.k_cache.get() + l * kKvPerLayer<C>;
+        typename Kv::Bits* const   v_cache = d.v_cache.get() + l * kKvPerLayer<C>;
 
         rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
         matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur);
@@ -308,8 +309,9 @@ std::variant<Decoder<C>, CudaError> Decoder<C>::make(Weights weights) {
     constexpr std::size_t n_ctx = C::n_ctx;
     Decoder               d{.weights = weights};
     MK_TRY(device_new(d.trace, 1));
-    MK_TRY(device_new(d.k_cache, M::n_layer * n_ctx * kKvPerPos<M>));
-    MK_TRY(device_new(d.v_cache, M::n_layer * n_ctx * kKvPerPos<M>));
+    // Out here kKvPerPos would also name the megakernel's, from phases.hpp.
+    MK_TRY(device_new(d.k_cache, M::n_layer * kKvPerLayer<C>));
+    MK_TRY(device_new(d.v_cache, M::n_layer * kKvPerLayer<C>));
     MK_TRY(device_new(d.rope, n_ctx * M::head_dim));
     MK_TRY(device_new(d.scores, M::n_head * n_ctx));
 
