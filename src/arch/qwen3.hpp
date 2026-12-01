@@ -28,7 +28,10 @@ struct Qwen3 {
 
     static constexpr Tensor      token_embd  = find(model::tensors, "token_embd.weight");
     static constexpr Tensor      output_norm = find(model::tensors, "output_norm.weight");
-    static constexpr Tensor      output      = find(model::tensors, "output.weight");
+    // A file with tied output weights has no output.weight and multiplies by its embedding.
+    static constexpr bool        tied_output = !has(model::tensors, "output.weight");
+    static constexpr Tensor      output =
+        find(model::tensors, tied_output ? "token_embd.weight" : "output.weight");
     static constexpr const auto& layers      = model::layers;
     // The embedding has one row per token. is_matrix below checks that the cast kept it.
     static constexpr auto n_vocab = static_cast<std::uint32_t>(token_embd.dims[1]);
@@ -69,6 +72,13 @@ constexpr bool is_matrix(const Tensor& t, std::size_t cols, std::size_t rows) {
 constexpr bool is_norm(const Tensor& t, std::size_t n) {
     return t.dtype == DType::F32 && t.n_dims == 1 && t.dims[0] == n;
 }
+static_assert(is_matrix(Qwen3::token_embd, Qwen3::n_embd, Qwen3::n_vocab),
+              "token_embd.weight is not a BF16 matrix {n_embd, n_vocab}");
+// A tied file's output is token_embd.weight, asserted above.
+static_assert(Qwen3::tied_output || is_matrix(Qwen3::output, Qwen3::n_embd, Qwen3::n_vocab),
+              "output.weight is not a BF16 matrix {n_embd, n_vocab}");
+static_assert(is_norm(Qwen3::output_norm, Qwen3::n_embd),
+              "output_norm.weight is not an F32 vector of n_embd");
 constexpr bool layers_have_qwen3_shapes() {
     using M = Qwen3;
     for (const auto& l : M::layers) {
@@ -86,7 +96,4 @@ constexpr bool layers_have_qwen3_shapes() {
     return true;
 }
 static_assert(layers_have_qwen3_shapes());
-static_assert(is_matrix(Qwen3::token_embd, Qwen3::n_embd, Qwen3::n_vocab) &&
-              is_matrix(Qwen3::output, Qwen3::n_embd, Qwen3::n_vocab) &&
-              is_norm(Qwen3::output_norm, Qwen3::n_embd));
 } // namespace mk

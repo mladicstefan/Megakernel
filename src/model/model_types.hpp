@@ -84,6 +84,16 @@ struct Array {
     std::uint64_t pos;
 };
 
+// Whether the table holds a tensor called name: an architecture asks before it falls back.
+constexpr bool has(const auto& tensors, std::string_view name) {
+    for (const Tensor& t : tensors) {
+        if (t.name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Never defined: find() calls it for a missing name, so the compile error prints this name.
 [[noreturn]] void tensor_name_not_found();
 
