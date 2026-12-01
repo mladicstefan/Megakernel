@@ -32,14 +32,27 @@ constexpr std::uint64_t kStateBytesPerPos = fusion::state_bytes_per_position(Ste
 template <MegakernelConfig C>
 constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
 
-// Where each tensor starts, as constants in the kernel.
+// Where each tensor starts, as constants in the kernel. A matrix is its typed handle, so the
+// kernel reads its format and shape from the type.
+template <ModelMatrices M>
 struct LayerOffsets {
-    std::uint64_t attn_norm, q, k, v, q_norm, k_norm, o, ffn_norm, gate, up, down;
+    std::uint64_t    attn_norm;
+    typename M::Q    q;
+    typename M::K    k;
+    typename M::V    v;
+    std::uint64_t    q_norm, k_norm;
+    typename M::O    o;
+    std::uint64_t    ffn_norm;
+    typename M::Gate gate;
+    typename M::Up   up;
+    typename M::Down down;
 };
 template <MegakernelConfig C>
 struct Offsets {
-    LayerOffsets  layer[C::Model::n_layer];
-    std::uint64_t token_embd, output_norm, output;
+    LayerOffsets<typename C::Model>  layer[C::Model::n_layer];
+    typename C::Model::Embd          token_embd;
+    std::uint64_t                    output_norm;
+    typename C::Model::Output        output;
 };
 template <MegakernelConfig C>
 constexpr Offsets<C> make_offsets() {
@@ -47,22 +60,19 @@ constexpr Offsets<C> make_offsets() {
     Offsets<C> o{};
     for (std::size_t l = 0; l < M::n_layer; ++l) {
         const auto& t = M::layers[l];
-        o.layer[l]    = {t.attn_norm.offset, t.q.offset,        t.k.offset,    t.v.offset,
-                         t.q_norm.offset,    t.k_norm.offset,   t.o.offset,    t.ffn_norm.offset,
-                         t.gate.offset,      t.up.offset,       t.down.offset};
+        o.layer[l]    = {t.attn_norm.offset, {t.q.offset},      {t.k.offset},  {t.v.offset},
+                         t.q_norm.offset,    t.k_norm.offset,   {t.o.offset},  t.ffn_norm.offset,
+                         {t.gate.offset},    {t.up.offset},     {t.down.offset}};
     }
-    o.token_embd  = M::token_embd.offset;
+    o.token_embd  = {M::token_embd.offset};
     o.output_norm = M::output_norm.offset;
-    o.output      = M::output.offset;
+    o.output      = {M::output.offset};
     return o;
 }
 // At namespace scope: a kernel may copy this, but may not call make_offsets itself.
 template <MegakernelConfig C>
 constexpr Offsets<C> kOffsets = make_offsets<C>();
 
-__device__ const std::uint16_t* bf16_at(const std::byte* base, std::uint64_t offset) {
-    return reinterpret_cast<const std::uint16_t*>(base + offset);
-}
 __device__ const float* f32_at(const std::byte* base, std::uint64_t offset) {
     return reinterpret_cast<const float*>(base + offset);
 }
@@ -145,12 +155,14 @@ __device__ Rows my_rows(unsigned rows) {
                    Grid<C>::warps);
 }
 
-// store(row, W[row] . xs) for each of this warp's rows of a rows x Cols matrix.
-template <MegakernelConfig C, unsigned Cols, class Store>
-__device__ void for_rows(const std::uint16_t* w, unsigned rows, const float* xs, Store store) {
-    const Rows mine = my_rows<C>(rows);
+// store(row, W[row] . xs) for each of this warp's rows of matrix w, read in its format.
+template <MegakernelConfig C, MatrixHandle Mat, class Store>
+__device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store store) {
+    const auto* const row0 = w.row(base, 0);
+    const Rows        mine = my_rows<C>(Mat::rows);
     for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float y = C::RowKernel::template dot<Cols>(w + std::size_t{r} * Cols, xs);
+        const float y =
+            Mat::Format::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);
         if (threadIdx.x % warp_size == 0) {
             store(r, y);
         }
@@ -363,7 +375,7 @@ __device__ void attention_merge(unsigned kv_head, unsigned pos, const AttnPartia
 template <MegakernelConfig C>
 struct Step {
     const std::byte*                     base;
-    const LayerOffsets*                  w;   // where the layer's tensors start
+    const LayerOffsets<typename C::Model>* w; // where the layer's tensors start
     const LayerTrace<typename C::Model>* in;  // what the phases read
     LayerTrace<typename C::Model>*       out; // what they write: the same trace in a normal step
     const float*                         x;   // the residual stream entering the layer
@@ -382,12 +394,9 @@ __device__ void run(QkvPhase, const Step<C>& s) {
     using M       = typename C::Model;
     auto* const a = s.out;
     load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C, M::n_embd>(bf16_at(s.base, s.w->q), kQ<C>, s.xs,
-                           [a](unsigned r, float y) { a->Qcur[r] = y; });
-    for_rows<C, M::n_embd>(bf16_at(s.base, s.w->k), kKvPerPos<C>, s.xs,
-                           [a](unsigned r, float y) { a->Kcur[r] = y; });
-    for_rows<C, M::n_embd>(bf16_at(s.base, s.w->v), kKvPerPos<C>, s.xs,
-                           [a](unsigned r, float y) { a->Vcur[r] = y; });
+    for_rows<C>(s.w->q, s.base, s.xs, [a](unsigned r, float y) { a->Qcur[r] = y; });
+    for_rows<C>(s.w->k, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
+    for_rows<C>(s.w->v, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
 }
 
 template <MegakernelConfig C>
@@ -412,20 +421,23 @@ __device__ void run(OutputPhase, const Step<C>& s) {
     auto* const        a = s.out;
     const float* const x = s.x;
     load<C>(s.in->kqv_out, kQ<C>, s.xs);
-    for_rows<C, kQ<C>>(bf16_at(s.base, s.w->o), C::Model::n_embd, s.xs,
-                       [a, x](unsigned r, float y) { a->ffn_inp[r] = y + fresh(x + r); });
+    for_rows<C>(s.w->o, s.base, s.xs,
+                [a, x](unsigned r, float y) { a->ffn_inp[r] = y + fresh(x + r); });
 }
 
 template <MegakernelConfig C>
 __device__ void run(FfnPhase, const Step<C>& s) {
-    constexpr unsigned kEmbd = C::Model::n_embd;
+    using M                  = typename C::Model;
+    constexpr unsigned kEmbd = M::n_embd;
     load_normed<C>(s.in->ffn_inp, f32_at(s.base, s.w->ffn_norm), kEmbd, s.xs, s.scratch);
-    const std::uint16_t* gate = bf16_at(s.base, s.w->gate);
-    const std::uint16_t* up   = bf16_at(s.base, s.w->up);
-    const Rows           mine = my_rows<C>(C::Model::n_ff);
+    const auto* const gate = s.w->gate.row(s.base, 0);
+    const auto* const up   = s.w->up.row(s.base, 0);
+    const Rows        mine = my_rows<C>(M::n_ff);
     for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float g = C::RowKernel::template dot<kEmbd>(gate + std::size_t{r} * kEmbd, s.xs);
-        const float u = C::RowKernel::template dot<kEmbd>(up + std::size_t{r} * kEmbd, s.xs);
+        const float g = M::Gate::Format::template dot<kEmbd>(
+            gate + std::size_t{r} * M::Gate::row_blocks, s.xs);
+        const float u =
+            M::Up::Format::template dot<kEmbd>(up + std::size_t{r} * M::Up::row_blocks, s.xs);
         if (threadIdx.x % warp_size == 0) {
             s.out->ffn_swiglu[r] = g / (1.0f + expf(-g)) * u;
         }
@@ -438,8 +450,8 @@ __device__ void run(DownPhase, const Step<C>& s) {
     auto* const       a = s.out;
     const auto* const i = s.in;
     load<C>(i->ffn_swiglu, M::n_ff, s.xs);
-    for_rows<C, M::n_ff>(bf16_at(s.base, s.w->down), M::n_embd, s.xs,
-                         [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
+    for_rows<C>(s.w->down, s.base, s.xs,
+                [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
 }
 
 // A phase of a layer: its effects say what it touches, and run does it.
@@ -479,16 +491,24 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
            AttnPartial<C>* partials, MegaSync<C>* sync, unsigned token, unsigned pos,
            unsigned epoch) {
     using M = typename C::Model;
-    // What this grid and row kernel must satisfy to run this model, one fact per assertion.
-    static_assert(whole_steps(M::n_embd, C::RowKernel::step),
-                  "the row kernel's step does not divide n_embd, the width of q, k, v, gate, up "
-                  "and output: choose a row kernel with a smaller step");
-    static_assert(whole_steps(kQ<C>, C::RowKernel::step),
-                  "the row kernel's step does not divide n_head * head_dim, the width of o: "
-                  "choose a row kernel with a smaller step");
-    static_assert(whole_steps(M::n_ff, C::RowKernel::step),
-                  "the row kernel's step does not divide n_ff, the width of down: choose a row "
-                  "kernel with a smaller step");
+    // What this grid and each matrix's format must satisfy to run this model, one fact per
+    // assertion. A format's row kernel takes whole steps of a row.
+    static_assert(whole_steps(M::Q::cols, M::Q::Format::step),
+                  "attn_q.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::K::cols, M::K::Format::step),
+                  "attn_k.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::V::cols, M::V::Format::step),
+                  "attn_v.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::O::cols, M::O::Format::step),
+                  "attn_output.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::Gate::cols, M::Gate::Format::step),
+                  "ffn_gate.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::Up::cols, M::Up::Format::step),
+                  "ffn_up.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::Down::cols, M::Down::Format::step),
+                  "ffn_down.weight: its format's row-kernel step does not divide its width");
+    static_assert(whole_steps(M::Output::cols, M::Output::Format::step),
+                  "the output matrix: its format's row-kernel step does not divide its width");
     // Grid<C> proves that every KV head has a block, that its blocks fit an SM and that
     // rows_of's products fit 32 bits, for any blocks per SM in its range.
     static_assert(M::head_dim % warp_size == 0,
@@ -503,9 +523,18 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
                       partitions(rows_of, M::n_ff, Grid<C>::warps) &&
                       partitions(rows_of, M::n_vocab, Grid<C>::warps),
                   "rows_of gives a row of a matrix no warp, or more than one");
-    // A matrix starts on general.alignment, and its rows are whole steps apart.
-    static_assert(model::alignment % C::RowKernel::alignment == 0,
-                  "general.alignment is not a multiple of the row kernel's alignment");
+    // A matrix starts on general.alignment and its rows are whole steps apart, so each row
+    // starts on its format's alignment.
+    static_assert(rows_aligned<typename M::Q>(model::alignment) &&
+                      rows_aligned<typename M::K>(model::alignment) &&
+                      rows_aligned<typename M::V>(model::alignment) &&
+                      rows_aligned<typename M::O>(model::alignment) &&
+                      rows_aligned<typename M::Gate>(model::alignment) &&
+                      rows_aligned<typename M::Up>(model::alignment) &&
+                      rows_aligned<typename M::Down>(model::alignment) &&
+                      rows_aligned<typename M::Output>(model::alignment),
+                  "general.alignment or a row's bytes is not a multiple of the alignment a "
+                  "matrix's format reads its rows at");
     // What the GPU must hold.
     static_assert(fits_static_shared_memory(kSharedBytes<C>),
                   "the megakernel's static shared memory for this model is more than the 48 KB "
@@ -532,10 +561,9 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
 
     // The embedding row, by one block.
     if (blockIdx.x == 0) {
-        const std::uint16_t* row =
-            bf16_at(base, offsets.token_embd) + std::size_t{token} * M::n_embd;
+        const auto* const row = offsets.token_embd.row(base, token);
         for (unsigned i = threadIdx.x; i < M::n_embd; i += kThreads) {
-            out->embd[i] = bf16_to_float(row[i]);
+            out->embd[i] = M::Embd::Format::weight(row, i);
         }
     }
     barrier<C>(sync, arrived += kBlocks);
@@ -556,13 +584,13 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     {
         __shared__ float     warp_logit[kWarpsPerBlock];
         __shared__ unsigned  warp_token[kWarpsPerBlock];
-        const std::uint16_t* w    = bf16_at(base, offsets.output);
-        const Rows           mine = my_rows<C>(M::n_vocab);
-        float                best = -INFINITY;
-        unsigned             at   = mine.begin;
+        const auto* const w    = offsets.output.row(base, 0);
+        const Rows        mine = my_rows<C>(M::n_vocab);
+        float             best = -INFINITY;
+        unsigned          at   = mine.begin;
         for (unsigned r = mine.begin; r < mine.end; ++r) {
-            const float y =
-                C::RowKernel::template dot<M::n_embd>(w + std::size_t{r} * M::n_embd, xs);
+            const float y = M::Output::Format::template dot<M::n_embd>(
+                w + std::size_t{r} * M::Output::row_blocks, xs);
             if (threadIdx.x % warp_size == 0) {
                 out->result_output[r] = y;
                 if (y > best) {

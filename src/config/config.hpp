@@ -2,7 +2,6 @@
 #include "config/gpu.hpp"
 #include "config/kv_format.hpp"
 #include "config/model_spec.hpp"
-#include "config/row_kernel.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -34,11 +33,10 @@ concept DecoderConfig = ModelSpec<typename C::Model> && KvFormat<typename C::Kv>
 // - threads, the threads of a block
 // - preferred_blocks_per_sm, the blocks on each SM, before the megakernel's Grid moves it into
 //   the range the model and the GPU allow
-// - RowKernel, how a warp multiplies a BF16 row by a vector
 // - barrier_spin_limit, how many times a block polls a grid barrier before it gives up
 template <class C>
 concept MegakernelConfig =
-    DecoderConfig<C> && GpuSpec<typename C::Gpu> && RowKernel<typename C::RowKernel> && requires {
+    DecoderConfig<C> && GpuSpec<typename C::Gpu> && requires {
         { C::threads } -> std::convertible_to<unsigned>;
         { C::preferred_blocks_per_sm } -> std::convertible_to<unsigned>;
         { C::barrier_spin_limit } -> std::convertible_to<unsigned>;
@@ -67,7 +65,6 @@ struct EngineConfig {
     // shortcut: one card and one model's 256 threads a block; measure again on another card or
     // for a model whose n_head / n_head_kv * head_dim differs.
     static constexpr unsigned preferred_blocks_per_sm = 2;
-    using RowKernel = RowDot8;
     // About a second of spinning: a barrier that waits this long will never be met.
     static constexpr unsigned barrier_spin_limit = 1u << 27;
 };

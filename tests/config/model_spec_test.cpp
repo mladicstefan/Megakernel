@@ -70,8 +70,7 @@ struct ReferenceThreads {
     static constexpr unsigned reference_threads = 256;
 };
 struct GridParts {
-    using Gpu       = mk::Rtx4070TiSuper;
-    using RowKernel = mk::RowDot8;
+    using Gpu = mk::Rtx4070TiSuper;
     static constexpr unsigned threads = 256;
 };
 struct SpinLimit {

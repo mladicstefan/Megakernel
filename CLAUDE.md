@@ -25,10 +25,14 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/config/`: `config.hpp` (the configuration types every kernel is a template over,
   `EngineConfig<Model, Gpu>`), `build.hpp` (`BuildModel` and `BuildConfig`, what this build
   names; only a build with a decoder has them), `model_spec.hpp` (`ModelSpec`, what a
-  decoder needs from a model), `gpu_catalogue.hpp` (GPUs as types, facts only: who each is,
+  decoder needs from a model, and `ModelMatrices`, its matrices as typed handles),
+  `gpu_catalogue.hpp` (GPUs as types, facts only: who each is,
   what it holds, the driver's per-SM limits; the rule that matches a driver's name to one),
   `gpu.hpp` (`BuildGpu`, the one this build is for), `kv_format.hpp` (KV cache formats as types),
-  `row_kernel.hpp` (row kernels as types), `checksum_kernel.hpp` (the weights' checksum
+  `weight_format.hpp` (weight formats as types: the `WeightFormat` concept, the registry
+  `FormatOf<DType>`, and `Matrix`, a tensor handle whose type is its format and shape),
+  `format_bf16.hpp` (`BF16` and its row kernel; another format is another such header),
+  `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
   size, the full-warp mask, the static shared memory limit).
 - `src/arch/`: one model type per architecture, every member read from `model.hpp`:
@@ -59,8 +63,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `reader_test`); `weights/checksum_test.cpp`, `base/numeric_test.cpp`,
   `reference/compare_test.cpp`, `decode/positions_test.cpp`,
   `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
-  `megakernel/phases_test.cpp`, `config/model_spec_test.cpp`
-  and `config/gpu_catalogue_test.cpp` (one binary,
+  `megakernel/phases_test.cpp`, `config/model_spec_test.cpp`,
+  `config/gpu_catalogue_test.cpp` and `config/weight_format_test.cpp` (one binary,
   `host_test`); `megakernel/neg/*.cpp` (schedules and grids that must fail to compile, each
   with the message ctest's `effects.*` and `grid.*` tests match);
   `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);

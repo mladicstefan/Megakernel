@@ -1,36 +1,16 @@
 #pragma once
 #include "base/numeric.hpp"
 #include "config/platform.hpp"
+#include "config/weight_format.hpp"
 
-#include <concepts>
+#include <cstddef>
 #include <cstdint>
 
-// How the megakernel multiplies one BF16 row by a vector. A row kernel is a type, so a
-// configuration can name another one without a change to the megakernel. nvcc compiles
-// this header: C++20 only.
+// BF16 weights, GGUF's dtype 30: each weight is the top 16 bits of an F32, so a weight is its
+// own block. nvcc compiles this header: C++20 only.
 namespace mk {
-// K::dot<Cols>(row, xs) is the dot product of the Cols weights at row with xs, computed by
-// one whole warp. Every lane gets the result. Cols is a multiple of K::step, and row starts
-// on a multiple of K::alignment bytes.
-template <class K>
-concept RowKernel = requires(const std::uint16_t* row, const float* xs) {
-    { K::step } -> std::convertible_to<unsigned>;
-    { K::alignment } -> std::convertible_to<unsigned>;
-    { K::template dot<K::step>(row, xs) } -> std::same_as<float>;
-};
-
-#ifdef __CUDACC__
-// The sum of v over the warp's lanes. Every lane gets it.
-__device__ inline float warp_sum(float v) {
-    for (unsigned lanes = warp_size / 2; lanes > 0; lanes /= 2) {
-        v += __shfl_xor_sync(full_warp_mask, v, lanes);
-    }
-    return v;
-}
-#endif
-
-// Each lane takes 8 consecutive weights (16 bytes) at a time, so the warp reads 512
-// contiguous bytes per step.
+// How a warp multiplies one BF16 row by a vector. Each lane takes 8 consecutive weights
+// (16 bytes) at a time, so the warp reads 512 contiguous bytes per step.
 struct RowDot8 {
     static constexpr unsigned lane_weights = 8; // a lane loads them as one uint4
     static constexpr unsigned step         = warp_size * lane_weights; // weights per warp step
@@ -57,11 +37,34 @@ struct RowDot8 {
         }
         return warp_sum(sum);
     }
-#else
-    // Host code can name the kernel, so the type is a RowKernel there too, but only device
-    // code can call it.
-    template <unsigned Cols>
-    static float dot(const std::uint16_t* row, const float* xs);
 #endif
 };
+
+struct BF16 {
+    using Block = std::uint16_t;
+    static constexpr DType    dtype         = DType::BF16;
+    static constexpr unsigned block_weights = 1;
+    static constexpr unsigned step          = RowDot8::step;
+    static constexpr unsigned alignment     = RowDot8::alignment;
+#ifdef __CUDACC__
+    template <unsigned Cols>
+    __device__ static float dot(const Block* row, const float* xs) {
+        return RowDot8::dot<Cols>(row, xs);
+    }
+    __device__ static float weight(const Block* row, unsigned i) {
+        return bf16_to_float(row[i]);
+    }
+#else
+    // Host code can name the format, so the type is a WeightFormat there too, but only device
+    // code can read a weight.
+    template <unsigned Cols>
+    static float dot(const Block* row, const float* xs);
+    static float weight(const Block* row, unsigned i);
+#endif
+};
+template <>
+struct FormatFor<DType::BF16> {
+    using type = BF16;
+};
+static_assert(WeightFormat<BF16> && HasFormat<DType::BF16>);
 } // namespace mk

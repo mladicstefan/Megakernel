@@ -95,7 +95,7 @@ constant in `src/config/platform.hpp`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/config-dark.svg">
-  <img src="docs/img/config.svg" alt="EngineConfig&lt;Model, Gpu&gt; has nine members; four are types checked by a concept, n_ctx is MK_N_CTX capped by the model's context length, threads derive from the model, the reference block size, the barrier's spin limit and the preferred blocks per SM are values, and the grid moves that preference into the range of blocks per SM the model and the GPU allow.">
+  <img src="docs/img/config.svg" alt="EngineConfig&lt;Model, Gpu&gt; has eight members; three are types checked by a concept, n_ctx is MK_N_CTX capped by the model's context length, threads derive from the model, the reference block size, the barrier's spin limit and the preferred blocks per SM are values, and the grid moves that preference into the range of blocks per SM the model and the GPU allow.">
 </picture>
 
 To swap a component, name another type in the struct. A grid that cannot run the model

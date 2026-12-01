@@ -25,9 +25,6 @@ constexpr unsigned blocks(std::size_t threads) {
 }
 
 // Tensor data on the device. Aligned: weights.hpp asserts it for the offsets.
-const std::uint16_t* bf16(Weights w, const Tensor& t) {
-    return reinterpret_cast<const std::uint16_t*>(w.base + t.offset);
-}
 const float* f32(Weights w, const Tensor& t) {
     return reinterpret_cast<const float*>(w.base + t.offset);
 }
@@ -37,11 +34,11 @@ __device__ unsigned thread_index() {
 }
 
 // The embedding row of one token.
-template <ModelSpec M>
-__global__ void embed_kernel(const std::uint16_t* row, float* out) {
+template <ModelMatrices M>
+__global__ void embed_kernel(const typename M::Embd::Format::Block* row, float* out) {
     const unsigned i = thread_index();
     if (i < M::n_embd) {
-        out[i] = bf16_to_float(row[i]);
+        out[i] = M::Embd::Format::weight(row, i);
     }
 }
 
@@ -64,21 +61,20 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* y, u
     }
 }
 
-// y = W x, with W rows x cols of BF16 in row-major order. One thread per row, summing in
-// column order.
-template <DecoderConfig C>
-__global__ void matvec_kernel(const std::uint16_t* w, const float* x, float* y, unsigned rows,
-                              unsigned cols) {
+// y = W x, with W the matrix m in row-major order, each weight read in its format. One thread
+// per row, summing in column order.
+template <DecoderConfig C, MatrixHandle Mat>
+__global__ void matvec_kernel(Mat m, const std::byte* base, const float* x, float* y) {
     const unsigned r = thread_index();
-    if (r >= rows) {
+    if (r >= Mat::rows) {
         return;
     }
-    const std::uint16_t* row = w + std::size_t{r} * cols;
-    float                sum = 0;
-    for (unsigned c = 0; c < cols; ++c) {
+    const auto* const row = m.row(base, r);
+    float             sum = 0;
+    for (unsigned c = 0; c < Mat::cols; ++c) {
         // llama.cpp's CPU backend rounds the vector to BF16 before a BF16 dot product.
         const float xc = C::llama_cpu_rounding ? round_to_bf16(x[c]) : x[c];
-        sum += bf16_to_float(row[c]) * xc;
+        sum += Mat::Format::weight(row, c) * xc;
     }
     y[r] = sum;
 }
@@ -214,11 +210,11 @@ __global__ void swiglu_kernel(const float* gate, const float* up, float* y, unsi
     }
 }
 
-template <DecoderConfig C>
+// Mat is the tensor's kind of matrix: the architecture type has proven the tensor is one.
+template <DecoderConfig C, MatrixHandle Mat>
 void matvec(Weights w, const Tensor& m, const float* x, float* y) {
-    const auto cols = static_cast<unsigned>(m.dims[0]);
-    const auto rows = static_cast<unsigned>(m.dims[1]);
-    matvec_kernel<C><<<blocks<C>(rows), C::reference_threads>>>(bf16(w, m), x, y, rows, cols);
+    matvec_kernel<C, Mat><<<blocks<C>(Mat::rows), C::reference_threads>>>(Mat{m.offset}, w.base,
+                                                                         x, y);
 }
 
 template <DecoderConfig C>
@@ -252,7 +248,7 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
     const float* const rope = d.rope.get() + std::size_t{d.n_past} * M::head_dim;
 
     embed_kernel<M><<<blocks<C>(M::n_embd), kThreads>>>(
-        bf16(w, M::token_embd) + std::size_t{token.id} * M::n_embd, t->embd);
+        typename M::Embd{M::token_embd.offset}.row(w.base, token.id), t->embd);
     const float* x = in->embd; // the residual stream
     for (std::size_t l = 0; l < M::n_layer; ++l) {
         const auto&                L       = M::layers[l];
@@ -262,9 +258,9 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
         typename Kv::Bits* const   v_cache = d.v_cache.get() + l * kKvPerLayer;
 
         rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
-        matvec<C>(w, L.q, i->attn_norm, a->Qcur);
-        matvec<C>(w, L.k, i->attn_norm, a->Kcur);
-        matvec<C>(w, L.v, i->attn_norm, a->Vcur);
+        matvec<C, typename M::Q>(w, L.q, i->attn_norm, a->Qcur);
+        matvec<C, typename M::K>(w, L.k, i->attn_norm, a->Kcur);
+        matvec<C, typename M::V>(w, L.v, i->attn_norm, a->Vcur);
         rms_norm<C>(w, L.q_norm, i->Qcur, a->Qcur_normed, M::n_head);
         rms_norm<C>(w, L.k_norm, i->Kcur, a->Kcur_normed, M::n_head_kv);
         rope_kernel<M><<<blocks<C>(M::n_head * kHalf<M>), kThreads>>>(i->Qcur_normed, rope,
@@ -276,21 +272,21 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
             v_cache + d.n_past * kKvPerPos<M>);
         attention_kernel<C><<<M::n_head, kThreads>>>(i->Qcur_rope, k_cache, v_cache, n_kv,
                                                      d.scores.get(), a->kqv_out);
-        matvec<C>(w, L.o, i->kqv_out, a->attn_out);
+        matvec<C, typename M::O>(w, L.o, i->kqv_out, a->attn_out);
         add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->attn_out, x, a->ffn_inp, M::n_embd);
 
         rms_norm<C>(w, L.ffn_norm, i->ffn_inp, a->ffn_norm, 1);
-        matvec<C>(w, L.gate, i->ffn_norm, a->ffn_gate);
-        matvec<C>(w, L.up, i->ffn_norm, a->ffn_up);
+        matvec<C, typename M::Gate>(w, L.gate, i->ffn_norm, a->ffn_gate);
+        matvec<C, typename M::Up>(w, L.up, i->ffn_norm, a->ffn_up);
         swiglu_kernel<<<blocks<C>(M::n_ff), kThreads>>>(i->ffn_gate, i->ffn_up, a->ffn_swiglu,
                                                         M::n_ff);
-        matvec<C>(w, L.down, i->ffn_swiglu, a->ffn_out);
+        matvec<C, typename M::Down>(w, L.down, i->ffn_swiglu, a->ffn_out);
         add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->ffn_out, i->ffn_inp, a->l_out,
                                                        M::n_embd);
         x = i->l_out;
     }
     rms_norm<C>(w, M::output_norm, x, t->result_norm, 1);
-    matvec<C>(w, M::output, in->result_norm, t->result_output);
+    matvec<C, typename M::Output>(w, M::output, in->result_norm, t->result_output);
 
     // A failed launch stays the last error until it is read, so one check covers them all.
     MK_TRY(cudaGetLastError());
