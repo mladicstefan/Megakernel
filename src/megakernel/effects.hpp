@@ -5,8 +5,9 @@
 #include <type_traits>
 #include <utility>
 
-// What an op touches, as types (its effects), and the proofs that a cut of an op list into
-// phases is valid. A phase is what every block runs between two grid barriers. The generator
+// What an op touches, as types (its effects), the proofs that a cut of an op list into phases
+// is valid, and what a launch holds, derived from the same types: its barriers, its shared
+// memory, its state. A phase is what every block runs between two grid barriers. The generator
 // that proposes a cut is not trusted: the checker re-proves any cut, written or generated
 // (docs/FUSION.md, section 2, states the theorem). Each proof is a constexpr function that
 // returns a value a host test can inspect; Valid and DistinctIds assert them with one message
@@ -18,11 +19,23 @@ namespace mk::fusion {
 // per block, so blocks never race on it.
 enum class Scope : unsigned char { Grid, State, Block };
 
-// A buffer is a type with a scope. The type is its identity.
+// The numbers of a grid that a buffer's size may depend on. Any grid, not only the build's,
+// so a caller can size shared memory for another blocks_per_sm.
+struct GridShape {
+    unsigned blocks;
+    unsigned warps_per_block;
+};
+
+// A buffer is a type with a scope. The type is its identity. A Block buffer states its bytes
+// for a grid, a State buffer its bytes per position: what a launch holds is their sum.
 template <class B>
 concept Buffer = requires {
     { B::scope } -> std::convertible_to<Scope>;
-};
+} && (B::scope != Scope::Block || requires(GridShape g) {
+    { B::bytes(g) } -> std::convertible_to<std::uint64_t>;
+}) && (B::scope != Scope::State || requires {
+    { B::bytes_per_position } -> std::convertible_to<std::uint64_t>;
+});
 
 // How an op's work splits a buffer among the grid: who owns which element. All: every block
 // touches every element. Rows: rows_of over the grid's warps, of n rows. Units: unit u (a
@@ -175,6 +188,7 @@ struct Flat<L<Items...>> {
     template <class I>
     static constexpr bool is_barrier = std::is_same_v<I, Barrier>;
     static constexpr unsigned n        = (0U + ... + (is_barrier<Items> ? 0U : 1U));
+    static constexpr unsigned barriers = sizeof...(Items) - n;
     static constexpr unsigned accesses = (0U + ... + Items::effects::count);
     // The ops alone, in order, so a diagnostic can name op i.
     using ops = decltype(std::tuple_cat(
@@ -348,12 +362,18 @@ struct BufferAt<Effects<As...>, J> {
     using type = typename std::tuple_element_t<J, std::tuple<As...>>::buffer;
 };
 
+// The first fact of H1 to H5 that schedule S, cut as written, violates with the buffers Given
+// on entry, if any.
+template <class S, Buffer... Given>
+constexpr Violation first_violation() {
+    const Violation hazard = check_phases<S>(Flat<S>::values.written);
+    return hazard.kind != Hazard::None ? hazard : well_ordered<S, Given...>();
+}
+
 // The schedule S, cut as written, holds H1 to H5 with the buffers Given on entry.
 template <class S, Buffer... Given>
 struct Valid {
-    static constexpr Violation hazard = check_phases<S>(Flat<S>::values.written);
-    static constexpr Violation v =
-        hazard.kind != Hazard::None ? hazard : well_ordered<S, Given...>();
+    static constexpr Violation v = first_violation<S, Given...>();
     template <unsigned I>
     using op = std::tuple_element_t<I, typename Flat<S>::ops>;
     static constexpr bool ok = Proof<S, v.kind, op<v.a>, op<v.b>,
@@ -425,4 +445,80 @@ struct DistinctIds {
     static constexpr bool      ok =
         IdCollision<std::tuple_element_t<c.i, Bs>, std::tuple_element_t<c.j, Bs>, c.found>::ok;
 };
+
+// What one kernel launch runs: runs of schedules in order, each repeating its schedule count
+// times (the layers).
+template <unsigned Count, class Ops>
+struct Run {
+    static constexpr unsigned count = Count;
+    using ops                       = Ops;
+};
+template <class... Runs>
+struct Launch {};
+
+template <class S>
+struct AsTuple;
+template <template <class...> class L, class... Items>
+struct AsTuple<L<Items...>> {
+    using type = std::tuple<Items...>;
+};
+// The launch's schedules, each once, as one schedule. Valid on it holds for every repetition
+// too when each repeated run ends in a barrier, as megakernel/phases.hpp's layer does: then no
+// phase spans two repetitions.
+template <class L>
+struct OnceT;
+template <class... Runs>
+struct OnceT<Launch<Runs...>> {
+    using type = decltype(std::tuple_cat(
+        std::declval<typename AsTuple<typename Runs::ops>::type>()...));
+};
+template <class L>
+using Once = typename OnceT<L>::type;
+
+// The barriers of a launch: each run's, once per repetition.
+template <class... Runs>
+constexpr unsigned barriers(Launch<Runs...>) {
+    return (0U + ... + (Runs::count * Flat<typename Runs::ops>::barriers));
+}
+
+template <Buffer B>
+constexpr std::uint64_t block_bytes_of(const GridShape& g) {
+    if constexpr (B::scope == Scope::Block) {
+        return B::bytes(g);
+    } else {
+        return 0;
+    }
+}
+template <class... Bs>
+constexpr std::uint64_t block_bytes(std::tuple<Bs...>, const GridShape& g) {
+    return (std::uint64_t{0} + ... + block_bytes_of<Bs>(g));
+}
+// A block's shared memory on grid g: every Block buffer of the launch, once. Each __shared__
+// variable has its own bytes, so the buffers of different phases add up.
+template <class... Runs>
+constexpr std::uint64_t shared_bytes(Launch<Runs...>, const GridShape& g) {
+    return block_bytes(BuffersOf<Once<Launch<Runs...>>>{}, g);
+}
+
+template <Buffer B>
+constexpr std::uint64_t position_bytes_of() {
+    if constexpr (B::scope == Scope::State) {
+        return B::bytes_per_position;
+    } else {
+        return 0;
+    }
+}
+template <class... Bs>
+constexpr std::uint64_t position_bytes(std::tuple<Bs...>) {
+    return (std::uint64_t{0} + ... + position_bytes_of<Bs>());
+}
+// What the launch's State buffers hold per position. A run's State buffers are its own, one
+// per repetition: each layer has its own KV cache.
+// shortcut: per position only; a state of fixed size (a recurrent one) needs a second term,
+// add it with the first architecture that has one.
+template <class... Runs>
+constexpr std::uint64_t state_bytes_per_position(Launch<Runs...>) {
+    return (std::uint64_t{0} + ... +
+            (Runs::count * position_bytes(BuffersOf<typename Runs::ops>{})));
+}
 } // namespace mk::fusion

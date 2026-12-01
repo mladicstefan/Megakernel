@@ -6,7 +6,6 @@
 
 namespace {
 using mk::partitions;
-using mk::PhaseList;
 using mk::Rows;
 using mk::rows_of;
 
@@ -120,34 +119,9 @@ TEST(AttentionMerge, NeedsOneThreadPerGroupDimension) {
 constexpr unsigned kSharedPerSm = 102400;
 constexpr unsigned kReserved    = 1024; // per block
 
-// The megakernel's shared memory for Qwen3-0.6B with blocks_per_sm blocks on each of 66 SMs.
-// More blocks give a KV head more members, and the merge one more value per member.
-constexpr std::uint64_t qwen_shared_bytes(unsigned blocks_per_sm) {
-    return mk::megakernel_shared_bytes(kFf, kThreads / 32, kGroup, kHeadDim,
-                                       66 * blocks_per_sm / kKvHeads);
-}
-
-TEST(SharedMemory, CountsTheBytesPtxasGivesQwen) {
-    EXPECT_EQ(qwen_shared_bytes(2), 23008u); // the perf gate's smem
-}
-
-TEST(SharedMemory, UpToFourBlocksOfQwenFitAnSm) {
-    for (unsigned blocks = 1; blocks <= 4; ++blocks) {
-        EXPECT_TRUE(mk::fits_shared_memory(blocks, qwen_shared_bytes(blocks), kReserved,
-                                           kSharedPerSm))
-            << blocks << " blocks";
-    }
-    EXPECT_FALSE(mk::fits_shared_memory(5, qwen_shared_bytes(5), kReserved, kSharedPerSm));
-}
-
 TEST(SharedMemory, StaticSharedMemoryStopsAt48KB) {
-    EXPECT_TRUE(mk::fits_static_shared_memory(qwen_shared_bytes(2)));
     EXPECT_TRUE(mk::fits_static_shared_memory(48 * 1024));
     EXPECT_FALSE(mk::fits_static_shared_memory(48 * 1024 + 1));
-    // Qwen3-4B, even at 1 block per SM: 32 query heads on 8 KV heads of 128 dimensions make
-    // 512 threads, and the feed-forward width is 9,728. 75,712 bytes.
-    EXPECT_FALSE(mk::fits_static_shared_memory(
-        mk::megakernel_shared_bytes(9728, 512 / 32, 32 / 8, kHeadDim, 66 / 8)));
 }
 
 TEST(SharedMemory, TheDriversReservePerBlockCounts) {
@@ -188,62 +162,5 @@ TEST(ContextLength, NCtxMayReachTheModelsContextLengthButNotPassIt) {
     EXPECT_TRUE(mk::within_context_length(32768, 32768));
     EXPECT_FALSE(mk::within_context_length(32769, 32768));
     EXPECT_FALSE(mk::within_context_length(65536, 32768));
-}
-
-// Phases that declare only what they read and write.
-template <unsigned Reads, unsigned Writes>
-struct Phase {
-    static constexpr unsigned reads  = Reads;
-    static constexpr unsigned writes = Writes;
-};
-// The six phases of the megakernel's layer, by what they read and write.
-using Qkv    = Phase<mk::kResidual, mk::kQkv>;
-using Part   = Phase<mk::kQkv, mk::kPartials>;
-using Merge  = Phase<mk::kPartials, mk::kKqv>;
-using Output = Phase<mk::kKqv | mk::kResidual, mk::kFfnInp>;
-using Ffn    = Phase<mk::kFfnInp, mk::kSwiglu>;
-using Down   = Phase<mk::kSwiglu | mk::kFfnInp, mk::kLayerOut>;
-using Layer  = PhaseList<Qkv, Part, Merge, Output, Ffn, Down>;
-
-TEST(PhaseList, TheLayerHoldsEveryProof) {
-    EXPECT_TRUE(mk::well_ordered(Layer{}));
-    EXPECT_TRUE(mk::one_writer_per_buffer(Layer{}));
-    EXPECT_TRUE(mk::writes_layer_output(Layer{}));
-}
-
-TEST(PhaseList, AMergeBeforeItsPartsIsNotWellOrdered) {
-    using Swapped = PhaseList<Qkv, Merge, Part, Output, Ffn, Down>;
-    EXPECT_FALSE(mk::well_ordered(Swapped{}));
-    EXPECT_TRUE(mk::one_writer_per_buffer(Swapped{}));
-    EXPECT_TRUE(mk::writes_layer_output(Swapped{}));
-}
-
-TEST(PhaseList, APhaseThatReadsABufferNobodyWroteIsNotWellOrdered) {
-    // Without Ffn, nobody writes the SwiGLU that Down reads.
-    using NoFfn = PhaseList<Qkv, Part, Merge, Output, Down>;
-    EXPECT_FALSE(mk::well_ordered(NoFfn{}));
-    EXPECT_TRUE(mk::one_writer_per_buffer(NoFfn{}));
-}
-
-TEST(PhaseList, TwoWritersOfOneBufferFail) {
-    using Twice = PhaseList<Qkv, Qkv, Part, Merge, Output, Ffn, Down>;
-    EXPECT_TRUE(mk::well_ordered(Twice{}));
-    EXPECT_FALSE(mk::one_writer_per_buffer(Twice{}));
-    // The residual stream has a writer already: the layer before.
-    using Overwrite = PhaseList<Qkv, Part, Merge, Phase<mk::kKqv, mk::kResidual>>;
-    EXPECT_FALSE(mk::one_writer_per_buffer(Overwrite{}));
-}
-
-TEST(PhaseList, ALayerThatNeverWritesItsOutputFails) {
-    using NoDown = PhaseList<Qkv, Part, Merge, Output, Ffn>;
-    EXPECT_TRUE(mk::well_ordered(NoDown{}));
-    EXPECT_TRUE(mk::one_writer_per_buffer(NoDown{}));
-    EXPECT_FALSE(mk::writes_layer_output(NoDown{}));
-    EXPECT_FALSE(mk::writes_layer_output(PhaseList<>{}));
-}
-
-TEST(PhaseList, ADecodeStepOfQwenHas170Barriers) {
-    EXPECT_EQ(mk::barriers(Layer{}, 28), 170u);
-    EXPECT_EQ(mk::barriers(PhaseList<>{}, 28), 2u);
 }
 } // namespace

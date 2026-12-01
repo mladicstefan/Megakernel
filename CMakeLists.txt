@@ -253,10 +253,12 @@ target_link_libraries(smoke_test PRIVATE GTest::gtest_main project_warnings)
 gtest_discover_tests(smoke_test)
 
 # The engine's host-only code: the checksum, BF16, the comparison metrics, the position
-# count, the megakernel's schedule and effect proofs and the model concept. No GPU and no model.
+# count, the megakernel's schedule, effect proofs and phase declarations, and the model
+# concept. No GPU and no model.
 add_executable(host_test tests/weights/checksum_test.cpp tests/base/numeric_test.cpp
   tests/reference/compare_test.cpp tests/decode/positions_test.cpp
   tests/megakernel/schedule_test.cpp tests/megakernel/effects_test.cpp
+  tests/megakernel/phases_test.cpp
   tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp)
 target_include_directories(host_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(host_test PRIVATE GTest::gtest_main project_warnings)

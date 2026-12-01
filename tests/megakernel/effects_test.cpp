@@ -15,10 +15,14 @@ struct G2 {
     static constexpr Scope scope = Scope::Grid;
 };
 struct St {
-    static constexpr Scope scope = Scope::State;
+    static constexpr Scope         scope              = Scope::State;
+    static constexpr std::uint64_t bytes_per_position = 6;
 };
 struct Sh {
-    static constexpr Scope scope = Scope::Block;
+    static constexpr Scope         scope = Scope::Block;
+    static constexpr std::uint64_t bytes(GridShape g) {
+        return 4 * std::uint64_t{g.warps_per_block};
+    }
 };
 // A type another one's id is forced onto, below: what a hash collision looks like.
 struct Twin {
@@ -130,4 +134,45 @@ static_assert(first_collision(std::tuple<G1, G2, Twin>{}).j == 2);
 static_assert(std::is_same_v<BuffersOf<Seq<ReadAll, Barrier, WriteRows>>, std::tuple<G1, G2>>);
 static_assert(std::is_same_v<BuffersOf<Seq<WriteRows, Barrier, Snapshot>>, std::tuple<G1, St, G2>>);
 static_assert(DistinctIds<Seq<WriteRows, ReadAll, Snapshot>>::ok);
+
+// A Block buffer must state its bytes for a grid, a State buffer its bytes per position.
+struct Unsized {
+    static constexpr Scope scope = Scope::Block;
+};
+struct Unbounded {
+    static constexpr Scope scope = Scope::State;
+};
+static_assert(Buffer<G1> && Buffer<Sh> && Buffer<St>);
+static_assert(!Buffer<Unsized> && !Buffer<Unbounded>);
+
+// What a launch holds, derived: a prologue once and a layer three times, both of which fill the
+// shared buffer Sh, and the layer updates the State buffer St.
+struct Sh2 {
+    static constexpr Scope         scope = Scope::Block;
+    static constexpr std::uint64_t bytes(GridShape g) {
+        return std::uint64_t{g.blocks};
+    }
+};
+struct Fill {
+    using effects = Effects<Wr<G1, One>, Wr<Sh, PerBlock>>;
+};
+struct Update {
+    using effects = Effects<Rd<G1>, Wr<Sh, PerBlock>, Wr<Sh2, PerBlock>, Up<St, Units<8>>>;
+};
+using Prologue = Seq<Fill, Barrier>;
+using Layer    = Seq<Update, Barrier, Snapshot, Barrier>; // Snapshot reads St again: one buffer
+using L        = Launch<Run<1, Prologue>, Run<3, Layer>>;
+static_assert(barriers(L{}) == 1 + 3 * 2);
+static_assert(barriers(Launch<>{}) == 0);
+// Sh once though two runs fill it, Sh2 once though the layer repeats, for any grid.
+static_assert(shared_bytes(L{}, {132, 8}) == 4 * 8 + 132);
+static_assert(shared_bytes(L{}, {66, 16}) == 4 * 16 + 66);
+static_assert(shared_bytes(Launch<Run<1, Seq<WriteRows>>>{}, {132, 8}) == 0);
+// St once per repetition of the run that names it.
+static_assert(state_bytes_per_position(L{}) == 3 * 6);
+static_assert(state_bytes_per_position(Launch<Run<1, Prologue>>{}) == 0);
+// Each run once, in order: the schedule Valid checks.
+static_assert(
+    std::is_same_v<Once<L>, std::tuple<Fill, Barrier, Update, Barrier, Snapshot, Barrier>>);
+static_assert(Valid<Once<L>>::ok);
 } // namespace

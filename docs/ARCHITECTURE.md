@@ -60,7 +60,8 @@ Each fact gets one owner.
 | `EngineConfig<Arch, Gpu>` | One of each, plus the KV format, the context length (`MK_N_CTX`, capped by the model's), the row kernel, the reference pass's block size and the barrier's spin limit. `threads` is derived from the model, not chosen. | P7 |
 | `platform.hpp` | What holds on every Nvidia GPU, so on no GPU type: the warp size, the full-warp mask and the 48 KB static shared memory limit. One named constant each. | P1 |
 | `Checksum256x4` | The weights' checksum kernel's launch, behind the `ChecksumKernel` concept, with the measurement it comes from. | P7 |
-| `schedule.hpp` | Every proof, as functions over plain numbers with one named assertion per fact: the row split, the attention split, the phase order, the barrier count, shared memory, device memory. | P5 |
+| `schedule.hpp` | The proofs over plain numbers, with one named assertion per fact: the row split, the attention split, shared memory, device memory. | P5 |
+| `effects.hpp`, `phases.hpp` | What each phase touches, declared once as effects over buffer types that carry their scope and size. The phase order is proven from them (no hazard between blocks, every buffer written before it is read), and the barrier count, a block's shared memory and the KV cache's bytes per position are derived from them. | P5 |
 | `VerifiedDevice<G>` | The device check, made once, as a type the megakernel requires. | P6 |
 
 What is a template over what: `Megakernel<B>` and its kernel over a build. The reference

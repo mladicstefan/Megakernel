@@ -177,8 +177,8 @@ Preconditions:
   so `blocks_per_sm` was measured with 256 threads only. 5 or more blocks per SM fail to build: their
   shared memory does not fit in an SM (see Capacity). `Megakernel::make` still fails with
   `the GPU cannot keep the whole grid resident` if the device cannot run that many blocks
-  per SM at once, and with `its static shared memory is not what megakernel_shared_bytes in
-  schedule.hpp counts` if a `__shared__` buffer was added without counting it. A barrier
+  per SM at once, and with `its static shared memory is not the sum of the Block buffers its
+  phases declare in phases.hpp` if a `__shared__` buffer was added without declaring it. A barrier
   that waits about a second gives up, and the step fails with `a barrier gave up waiting
   for the rest of the grid`.
 - `--megakernel` and `--compare` cannot be combined. Compare the megakernel with the
