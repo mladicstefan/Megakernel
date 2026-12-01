@@ -2,11 +2,42 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace mk {
 namespace {
+// A GPU type by the members GpuSpec asks for, so a test type can leave one out.
+struct Identity {
+    static constexpr const char* name      = "test GPU";
+    static constexpr unsigned    sms       = 1;
+    static constexpr unsigned    cuda_arch = 89;
+};
+struct Memory {
+    static constexpr std::uint64_t device_memory             = 1;
+    static constexpr unsigned      shared_per_sm             = 1;
+    static constexpr unsigned      shared_reserved_per_block = 0;
+};
+struct ThreadsPerSm {
+    static constexpr unsigned threads_per_sm = 1;
+};
+struct MaxBlocksPerSm {
+    static constexpr unsigned max_blocks_per_sm = 1;
+};
+struct MaxDynamicShared {
+    static constexpr unsigned max_dynamic_shared_bytes = 1;
+};
+struct Complete : Identity, Memory, ThreadsPerSm, MaxBlocksPerSm, MaxDynamicShared {};
+struct NoThreadsPerSm : Identity, Memory, MaxBlocksPerSm, MaxDynamicShared {};
+struct NoMaxBlocksPerSm : Identity, Memory, ThreadsPerSm, MaxDynamicShared {};
+struct NoMaxDynamicShared : Identity, Memory, ThreadsPerSm, MaxBlocksPerSm {};
+// The driver's per-SM limits are part of every GPU type: one without them is not a GpuSpec.
+static_assert(GpuSpec<Complete>);
+static_assert(!GpuSpec<NoThreadsPerSm>);
+static_assert(!GpuSpec<NoMaxBlocksPerSm>);
+static_assert(!GpuSpec<NoMaxDynamicShared>);
+
 TEST(SameCard, TheDriversBrandPrefixIsNotPartOfTheName) {
     EXPECT_TRUE(same_card("NVIDIA GeForce RTX 4070 Ti SUPER", Rtx4070TiSuper::name));
     EXPECT_TRUE(same_card("RTX 4070 Ti SUPER", Rtx4070TiSuper::name));

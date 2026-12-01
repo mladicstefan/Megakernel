@@ -26,7 +26,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `EngineConfig<Model, Gpu>`), `build.hpp` (`BuildModel` and `BuildConfig`, what this build
   names; only a build with a decoder has them), `model_spec.hpp` (`ModelSpec`, what a
   decoder needs from a model), `gpu_catalogue.hpp` (GPUs as types: who each is, what it holds, the
-  megakernel's measured blocks per SM; the rule that matches a driver's name to one),
+  driver's per-SM limits, the megakernel's measured blocks per SM; the rule that matches a
+  driver's name to one),
   `gpu.hpp` (`BuildGpu`, the one this build is for), `kv_format.hpp` (KV cache formats as types),
   `row_kernel.hpp` (row kernels as types), `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
@@ -89,10 +90,11 @@ cmake -S . -B build && cmake --build build -j && ctest --test-dir build
   writes `build/generated/build_gpu.hpp`. A card that has a type in
   `src/config/gpu_catalogue.hpp` gets it (its numbers are `static_assert`ed against the
   driver's); any other Nvidia card gets a generated `DetectedGpu` with an unmeasured
-  `blocks_per_sm`. `-DMK_GPU=detected` forces the generated type. `-DMK_GPU=<type>` names a
-  catalogue type for a GPU that is not here (`Rtx5070` compiles but has never run). The build
-  compiles CUDA for the selected GPU's architecture alone, and ignores
-  `CMAKE_CUDA_ARCHITECTURES`. No device is a configure error that names `-DMK_GPU=<type>`.
+  `blocks_per_sm`. Every GPU type carries the driver's per-SM limits (`threads_per_sm`,
+  `max_blocks_per_sm`, `max_dynamic_shared_bytes`), which `DetectedGpu` takes from the driver.
+  `-DMK_GPU=detected` forces the generated type. `-DMK_GPU=<type>` names a catalogue type for
+  a GPU that is not here (`Rtx5070` compiles but has never run). The build compiles CUDA for
+  the selected GPU's architecture alone, and ignores `CMAKE_CUDA_ARCHITECTURES`. No device is a configure error that names `-DMK_GPU=<type>`.
   Another GPU in the catalogue is a type in `gpu_catalogue.hpp` and a line in its
   `MK_GPU_CATALOGUE`.
 - **Context cap:** `-DMK_N_CTX=<n>` (default 4096) is the most positions the KV cache holds,

@@ -16,13 +16,20 @@ concept GpuIdentity = requires {
     { G::cuda_arch } -> std::convertible_to<unsigned>; // 89 is sm_89
 };
 
-// What it holds, in bytes.
+// What it holds.
 template <class G>
 concept GpuCapacity = requires {
-    { G::device_memory } -> std::convertible_to<std::uint64_t>;
-    { G::shared_per_sm } -> std::convertible_to<unsigned>;
-    // What the driver keeps of shared_per_sm for each resident block.
+    { G::device_memory } -> std::convertible_to<std::uint64_t>; // bytes
+    { G::shared_per_sm } -> std::convertible_to<unsigned>;       // bytes
+    // What the driver keeps of shared_per_sm for each resident block, in bytes.
     { G::shared_reserved_per_block } -> std::convertible_to<unsigned>;
+    // The driver's per-SM limits below follow cuda_arch more than the card.
+    // Threads one SM keeps resident: maxThreadsPerMultiProcessor.
+    { G::threads_per_sm } -> std::convertible_to<unsigned>;
+    // Blocks one SM keeps resident, whatever their size: maxBlocksPerMultiProcessor.
+    { G::max_blocks_per_sm } -> std::convertible_to<unsigned>;
+    // Shared memory one block may opt in to past 48 KB, in bytes: sharedMemPerBlockOptin.
+    { G::max_dynamic_shared_bytes } -> std::convertible_to<unsigned>;
 };
 
 template <class G>
@@ -36,6 +43,9 @@ struct Rtx4070TiSuper {
     static constexpr std::uint64_t device_memory             = 16764764160; // totalGlobalMem
     static constexpr unsigned      shared_per_sm             = 102400;
     static constexpr unsigned      shared_reserved_per_block = 1024;
+    static constexpr unsigned      threads_per_sm            = 1536;
+    static constexpr unsigned      max_blocks_per_sm         = 24;
+    static constexpr unsigned      max_dynamic_shared_bytes  = 101376;
     // The megakernel's blocks per SM. Measured over 141 positions: 2.27 ms per step with 2
     // blocks per SM, 2.29 with 1, 2.30 with 3, 2.43 with 4. More than 4 do not fit on an SM.
     // shortcut: measured with Qwen3-0.6B's 256 threads a block, which the model derives;
@@ -55,6 +65,12 @@ struct Rtx5070 {
     // 99 KB per block, which leaves 1 KB per block.
     static constexpr unsigned shared_per_sm             = 102400;
     static constexpr unsigned shared_reserved_per_block = 1024;
+    // Unmeasured: the CUDA programming guide's limits for compute capability 12.x, 48 warps
+    // and 24 blocks per SM.
+    static constexpr unsigned threads_per_sm    = 1536;
+    static constexpr unsigned max_blocks_per_sm = 24;
+    // Unmeasured: the guide's 99 KB per block, as above.
+    static constexpr unsigned max_dynamic_shared_bytes = 101376;
     // Unmeasured: the RTX 4070 Ti SUPER's.
     static constexpr unsigned blocks_per_sm = 2;
 };

@@ -78,6 +78,9 @@ struct NoSmGpu {
     static constexpr std::uint64_t device_memory             = 0;
     static constexpr unsigned      shared_per_sm             = 0;
     static constexpr unsigned      shared_reserved_per_block = 0;
+    static constexpr unsigned      threads_per_sm            = 0;
+    static constexpr unsigned      max_blocks_per_sm         = 0;
+    static constexpr unsigned      max_dynamic_shared_bytes  = 0;
 };
 
 TEST(VerifiedDevice, RefusesADeviceWithAnotherSmCount) {
