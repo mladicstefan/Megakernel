@@ -156,8 +156,11 @@ int main(int argc, char** argv) {
         return fail("the device's name '" + driver_name + "' has a character this probe does not copy.");
     }
     const unsigned arch = static_cast<unsigned>(p.major * 10 + p.minor);
-    const std::uint64_t shared_per_sm = p.sharedMemPerMultiprocessor;
-    const std::uint64_t reserved      = p.reservedSharedMemPerBlock;
+    const std::uint64_t shared_per_sm     = p.sharedMemPerMultiprocessor;
+    const std::uint64_t reserved          = p.reservedSharedMemPerBlock;
+    const std::uint64_t threads_per_sm    = static_cast<std::uint64_t>(p.maxThreadsPerMultiProcessor);
+    const std::uint64_t max_blocks_per_sm = static_cast<std::uint64_t>(p.maxBlocksPerMultiProcessor);
+    const std::uint64_t optin             = p.sharedMemPerBlockOptin;
     const std::string facts = driver_name + ", " + std::to_string(p.multiProcessorCount) +
                               " SMs, sm_" + std::to_string(arch) + ", " +
                               std::to_string(p.totalGlobalMem >> 20) + " MiB";
@@ -176,6 +179,9 @@ int main(int argc, char** argv) {
         header += check(known->type, "cuda_arch", "==", arch, "is not");
         header += check(known->type, "shared_per_sm", "==", shared_per_sm, "is not");
         header += check(known->type, "shared_reserved_per_block", "==", reserved, "is not");
+        header += check(known->type, "threads_per_sm", "==", threads_per_sm, "is not");
+        header += check(known->type, "max_blocks_per_sm", "==", max_blocks_per_sm, "is not");
+        header += check(known->type, "max_dynamic_shared_bytes", "==", optin, "is not");
         // A card's total memory varies a little with the driver: only a claim of more is wrong.
         header += check(known->type, "device_memory", "<=", p.totalGlobalMem, "claims more than");
     } else {
@@ -186,6 +192,9 @@ int main(int argc, char** argv) {
         header += "    static constexpr std::uint64_t device_memory             = " + std::to_string(p.totalGlobalMem) + ";\n";
         header += "    static constexpr unsigned      shared_per_sm             = " + std::to_string(shared_per_sm) + ";\n";
         header += "    static constexpr unsigned      shared_reserved_per_block = " + std::to_string(reserved) + ";\n";
+        header += "    static constexpr unsigned      threads_per_sm            = " + std::to_string(threads_per_sm) + ";\n";
+        header += "    static constexpr unsigned      max_blocks_per_sm         = " + std::to_string(max_blocks_per_sm) + ";\n";
+        header += "    static constexpr unsigned      max_dynamic_shared_bytes  = " + std::to_string(optin) + ";\n";
         header += "    // Unmeasured: the RTX 4070 Ti SUPER's. Measure it on this card before trusting it.\n";
         header += "    static constexpr unsigned      blocks_per_sm             = " + std::to_string(unmeasured_blocks_per_sm) + ";\n";
         header += "};\nstatic_assert(GpuSpec<DetectedGpu>);\n";
