@@ -176,6 +176,12 @@ static_assert(barriers(Launch<>{}) == 0);
 static_assert(shared_bytes(L{}, {132, 8}) == 4 * 8 + 132);
 static_assert(shared_bytes(L{}, {66, 16}) == 4 * 16 + 66);
 static_assert(shared_bytes(Launch<Run<1, Seq<WriteRows>>>{}, {132, 8}) == 0);
+// In one array of dynamic shared memory, in first-seen order: Sh, then Sh2, which ends where
+// shared_bytes does.
+static_assert(shared_offset<Sh>(L{}, {132, 8}) == 0);
+static_assert(shared_offset<Sh2>(L{}, {132, 8}) == 4 * 8);
+static_assert(shared_offset<Sh2>(L{}, {132, 8}) + Sh2::bytes({132, 8}) ==
+              shared_bytes(L{}, {132, 8}));
 // St once per repetition of the run that names it.
 static_assert(state_bytes_per_position(L{}) == 3 * 6);
 static_assert(state_bytes_per_position(Launch<Run<1, Prologue>>{}) == 0);

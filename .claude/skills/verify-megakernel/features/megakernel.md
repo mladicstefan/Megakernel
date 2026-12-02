@@ -29,7 +29,8 @@ difference per tensor and exits 1 when a limit is exceeded.
   (`src/weights/verified_device.hpp`), so a caller that skips it does not compile.
 - `mega-capacity`: a configuration the GPU cannot hold fails to build, one message per
   fact: no blocks per SM that give every KV head a block and fit an SM (one message per
-  limit: blocks, threads or shared memory per SM, or the row split's 32 bits), a state of a
+  limit: blocks, threads or shared memory per SM, the shared memory a block may opt in to,
+  or the row split's 32 bits), a state of a
   fixed size (a recurrent state, one slot per layer whose kind declares it) that does not fit
   in device memory next to the weights, a KV cache (one slot per layer whose kind declares it)
   that does not fit next to both, and an `n_ctx` past the model's `context_length`. A
@@ -114,10 +115,22 @@ Preconditions:
     (`kqv_out` 7.6e-7), and the same 700 tokens.
   - `512 1536 4 2 128 2 1024 ctx=2048`: 256 threads, a cache of 2,048 positions. Within
     tolerance with `--generate 2000` (`kqv_out` 4.4e-4), and the same 2,000 tokens.
-  - `2560 9728 32 8 128 36 151936 sparse`, Qwen3-4B's shape: `engine` fails to build with
-    `static assertion failed with "the megakernel's static shared memory for this model is
-    more than the 48 KB CUDA gives a block: ..."` and no other error. 512 threads and an
-    `xs` of 9,728 floats make 76 KB.
+  - `2560 9728 32 8 128 36 151936 sparse`, Qwen3-4B's shape: 512 threads and an `xs` of
+    9,728 floats make 75,712 bytes of shared memory, past the 48 KB of `__shared__`
+    variables, so its Block buffers take dynamic shared memory: one block per SM (a second
+    does not fit the SM's 102,400 bytes), within the 101,376 a block may opt in to. Until
+    2026-12-01 `engine` failed to build with `"the megakernel's static shared memory for
+    this model is more than the 48 KB CUDA gives a block"`. Measured on 2026-12-01, compile
+    only: no warning; ptxas gives the megakernel 98 registers, no spill, no stack, 0 bytes
+    of static shared memory, and its PTX one `extern .shared` array; 5,264 SASS
+    instructions. Not yet run on a GPU.
+  - `512 4096 8 2 128 2 1024`: 512 threads and 53,984 bytes of shared memory (an `xs` of
+    4,096 floats and attention's 32 KB of warp sums), so dynamic shared memory at one block
+    per SM, with weights that are not zeros: the first launch with dynamic shared memory to
+    check. Compile only on 2026-12-01: 91 registers, no spill, 0 bytes of static shared
+    memory, 3,776 SASS instructions. Owed on a GPU: within tolerance with `--generate 700`, the same tokens from
+    `run-engine decode` as from the reference pass, and the watchdog, as for "Layers of
+    several formats" below.
   Measured on 2026-11-26 before the model became a type; each derives 256 threads, the
   number typed by hand then:
   - `512 1536 4 2 128 2 1024`: within tolerance with `--generate 700`, and the same 700
@@ -206,7 +219,10 @@ Preconditions:
   its nearer end (see Capacity for an empty range). `Megakernel::make` still fails with
   `the GPU cannot keep the whole grid resident` if the device cannot run that many blocks
   per SM at once, and with `its static shared memory is not the sum of the Block buffers its
-  phases declare in phases.hpp` if a `__shared__` buffer was added without declaring it. A barrier
+  phases declare in phases.hpp` if a `__shared__` buffer was added without declaring it (or,
+  for a step past 48 KB, whose Block buffers are dynamic shared memory, with `it has static
+  shared memory besides the dynamic shared memory that holds the Block buffers its phases
+  declare`). A barrier
   that waits about a second gives up, and the step fails with `a barrier gave up waiting
   for the rest of the grid`.
 - `--megakernel` and `--compare` cannot be combined. Compare the megakernel with the

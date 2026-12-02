@@ -57,10 +57,17 @@ MK_HOST_DEVICE constexpr bool each_kv_head_has_a_block(unsigned blocks, unsigned
     return blocks >= kv_heads;
 }
 
-// Whether a block's static shared memory is within CUDA's limit for __shared__ variables, on
-// every GPU.
+// Whether a block's shared memory is within CUDA's limit for __shared__ variables, on every
+// GPU. Past it, a block takes dynamic shared memory.
 MK_HOST_DEVICE constexpr bool fits_static_shared_memory(std::uint64_t block_bytes) {
     return block_bytes <= max_static_shared_bytes;
+}
+
+// Whether a block's shared memory is within what a block may opt in to on its GPU,
+// max_dynamic_shared_bytes.
+MK_HOST_DEVICE constexpr bool fits_block_shared_memory(std::uint64_t block_bytes,
+                                                       unsigned max_dynamic_shared_bytes) {
+    return block_bytes <= max_dynamic_shared_bytes;
 }
 
 // Whether blocks_per_sm blocks of block_bytes static shared memory each are resident on one
@@ -75,9 +82,10 @@ MK_HOST_DEVICE constexpr bool fits_shared_memory(unsigned blocks_per_sm,
 // What stops the blocks per SM from going higher.
 enum class Limit : unsigned char {
     None,         // nothing yet: only while blocks_per_sm_range counts
-    BlocksPerSm,  // the GPU's max_blocks_per_sm
-    ThreadsPerSm, // the GPU's threads_per_sm
-    SharedPerSm,  // the GPU's shared_per_sm, less shared_reserved_per_block for each block
+    BlocksPerSm,    // the GPU's max_blocks_per_sm
+    ThreadsPerSm,   // the GPU's threads_per_sm
+    SharedPerBlock, // the GPU's max_dynamic_shared_bytes, what one block may opt in to
+    SharedPerSm,    // the GPU's shared_per_sm, less shared_reserved_per_block for each block
     Split32Bits,  // rows_of's products for the widest matrix, in 32 bits
 };
 
@@ -97,8 +105,9 @@ struct BlocksPerSm {
 // The blocks per SM that run blocks of `threads` on every SM of G, for a model of kv_heads KV
 // heads whose widest matrix has `rows` rows. shared(b) is a block's shared memory when every
 // SM runs b blocks: it is recounted for each b, as a bigger grid gives a KV head more
-// attention members. At the lowest, every KV head has a block. At the highest, one SM keeps
-// that many blocks resident and rows_of's products fit 32 bits; one more breaks `binds`.
+// attention members. At the lowest, every KV head has a block. At the highest, a block may opt
+// in to its shared memory, one SM keeps that many blocks resident and rows_of's products fit
+// 32 bits; one more breaks `binds`.
 template <GpuSpec G, class SharedBytes>
 constexpr BlocksPerSm blocks_per_sm_range(unsigned threads, unsigned kv_heads, unsigned rows,
                                           SharedBytes shared) {
@@ -111,6 +120,8 @@ constexpr BlocksPerSm blocks_per_sm_range(unsigned threads, unsigned kv_heads, u
             range.binds = Limit::BlocksPerSm;
         } else if (b * threads > G::threads_per_sm) {
             range.binds = Limit::ThreadsPerSm;
+        } else if (!fits_block_shared_memory(shared(b), G::max_dynamic_shared_bytes)) {
+            range.binds = Limit::SharedPerBlock;
         } else if (!fits_shared_memory(b, shared(b), G::shared_reserved_per_block,
                                        G::shared_per_sm)) {
             range.binds = Limit::SharedPerSm;

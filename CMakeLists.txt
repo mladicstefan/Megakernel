@@ -314,6 +314,13 @@ add_test(NAME grid.names_the_limit_that_leaves_no_blocks_per_sm COMMAND ${CMAKE_
   -DMK_N_CTX=${MK_N_CTX} ${neg}/one_sm.cpp)
 set_tests_properties(grid.names_the_limit_that_leaves_no_blocks_per_sm PROPERTIES
   PASS_REGULAR_EXPRESSION "every KV head a block do not fit in the shared memory of one SM")
+# A step past 48 KB takes dynamic shared memory, up to what a block may opt in to on its GPU.
+add_test(NAME grid.names_the_shared_memory_a_block_may_opt_in_to COMMAND ${CMAKE_CXX_COMPILER}
+  -std=c++20 -fsyntax-only -I${CMAKE_SOURCE_DIR}/src -I${GEN_DIR} -DMK_GPU=${MK_GPU_TYPE}
+  -DMK_N_CTX=${MK_N_CTX} ${neg}/opt_in.cpp)
+set_tests_properties(grid.names_the_shared_memory_a_block_may_opt_in_to PROPERTIES
+  PASS_REGULAR_EXPRESSION
+  "a block needs more shared memory than it may opt in to, the GPU's max_dynamic_shared_bytes")
 # A tensor whose dtype has no format stops the build at the registry, which names the dtype in
 # its instantiation; the architecture's assertion then names the tensor.
 add_test(NAME formats.refuses_a_dtype_with_no_format COMMAND ${CMAKE_CXX_COMPILER} -std=c++20

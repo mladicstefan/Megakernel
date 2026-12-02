@@ -53,15 +53,18 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `schedule.hpp` (the row split, the capacity proofs the kernel asserts and the range of
   blocks per SM a GPU type allows, as constexpr functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
-  minimum; a launch's barriers, a block's threads, shared memory, state bytes per position
-  and of a fixed size, and traffic, derived from the effects), `phases.hpp` (the megakernel's
+  minimum; a launch's barriers, a block's threads, shared memory and each Block buffer's
+  place in one dynamic array, state bytes per position and of a fixed size, and traffic,
+  derived from the effects), `phases.hpp` (the megakernel's
   buffers, its phases' effects, matrices and threads, the phase lists kinds name, and a
   decode step's schedule, one run of a kind's phases for each run of the model: the one
   description of what each phase touches; `megakernel.cu` defines what
   each runs, out of line per kind when a model has more than one; a State buffer's slots,
   one per layer whose kind declares it, and `fits_device`; and `Grid`, the threads
-  every phase accepts and the configuration's preferred blocks per SM moved into the range
-  that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,
+  every phase accepts, the configuration's preferred blocks per SM moved into the range
+  that fits, and its shared memory: `__shared__` arrays up to 48 KB, one array of dynamic
+  shared memory past it, which `megakernel.cu`'s `BlockArray` chooses at compile time),
+  `cost.hpp` (a step's floor, its prediction under the GPU's prices,
   and merge dominance; the kernel includes none of it).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
   checked against), `trace.hpp` (a step's `Trace`, and `for_each_tensor`, which names each

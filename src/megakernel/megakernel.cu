@@ -25,12 +25,42 @@ constexpr unsigned kLaneDims = C::Model::head_dim / warp_size;
 template <MegakernelConfig C>
 constexpr unsigned kMembers = attention_members<C>(Grid<C>::blocks);
 
-// What a step holds and waits for, from the phases' declarations: a block's static shared
-// memory and the barriers.
-template <MegakernelConfig C>
-constexpr std::uint64_t kSharedBytes = fusion::shared_bytes(StepOps<C>{}, shape_of<C>);
+// What a step waits for, from the phases' declarations: its barriers. And the dynamic shared
+// memory it takes: none when its Block buffers fit the static limit.
 template <MegakernelConfig C>
 constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
+template <MegakernelConfig C>
+constexpr std::size_t kDynamicSharedBytes = Grid<C>::dynamic_shared ? Grid<C>::shared_bytes : 0;
+
+// Block buffer B's bytes, and where it starts in dynamic shared memory.
+template <MegakernelConfig C, class B>
+constexpr std::uint64_t kBufferBytes = B::bytes(shape_of<C>);
+template <MegakernelConfig C, class B>
+constexpr std::uint64_t kSharedOffset = fusion::shared_offset<B>(StepOps<C>{}, shape_of<C>);
+
+// Block buffer B's array, of type T, at its place in the one array of dynamic shared memory.
+template <MegakernelConfig C, class B, class T>
+__device__ T& dynamic_array() {
+    static_assert(sizeof(T) == kBufferBytes<C, B>,
+                  "a shared array is not the bytes its Block buffer declares in phases.hpp");
+    static_assert(kSharedOffset<C, B> % alignof(T) == 0,
+                  "a Block buffer starts off its values' alignment in dynamic shared memory");
+    extern __shared__ float4 dynamic_shared[]; // 16-byte aligned
+    return *reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(dynamic_shared) +
+                                 kSharedOffset<C, B>);
+}
+// How a function declares Block buffer B's array T: `__shared__ BlockArray<C, B, T> name;`.
+// Within the static limit it is T, a plain __shared__ array, the code qwen3 gets; past it, an
+// empty object that indexes and decays as T does, into B's place in dynamic shared memory, and
+// that nothing reads, so it keeps no byte. Not a function that returns a reference: indexing
+// through one changes qwen3's SASS.
+template <MegakernelConfig C, class B, class T>
+struct DynamicArray {
+    __device__ auto& operator[](unsigned i) const { return dynamic_array<C, B, T>()[i]; }
+    __device__ operator std::remove_extent_t<T>*() const { return dynamic_array<C, B, T>(); }
+};
+template <MegakernelConfig C, class B, class T>
+using BlockArray = std::conditional_t<Grid<C>::dynamic_shared, DynamicArray<C, B, T>, T>;
 
 // Where each tensor starts, as constants in the kernel. A matrix is its typed handle, so the
 // kernel reads its format and shape from the type. A layer's are its architecture's
@@ -185,15 +215,16 @@ __device__ void attention_part(unsigned kv_head, unsigned member,
     using Kv = typename C::Kv;
     using M  = typename C::Model;
     constexpr unsigned kWarpsPerBlock = Grid<C>::warps_per_block;
-    __shared__ float q[kGroup<C>][M::head_dim];
-    __shared__ float k[M::head_dim];
-    __shared__ float v[M::head_dim];
-    __shared__ float warp_max[kWarpsPerBlock][kGroup<C>];
-    __shared__ float warp_sum_[kWarpsPerBlock][kGroup<C>];
-    __shared__ float warp_acc[kWarpsPerBlock][kGroup<C>][M::head_dim];
-    const unsigned   t    = threadIdx.x;
-    const unsigned   slot = kv_head * M::head_dim;
-    const float      n    = static_cast<float>(M::head_dim);
+    __shared__ BlockArray<C, buf::AttnQ<C>, float[kGroup<C>][M::head_dim]>        q;
+    __shared__ BlockArray<C, buf::AttnK<C>, float[M::head_dim]>                   k;
+    __shared__ BlockArray<C, buf::AttnV<C>, float[M::head_dim]>                   v;
+    __shared__ BlockArray<C, buf::WarpMax<C>, float[kWarpsPerBlock][kGroup<C>]> warp_max;
+    __shared__ BlockArray<C, buf::WarpSum<C>, float[kWarpsPerBlock][kGroup<C>]> warp_sum_;
+    __shared__ BlockArray<C, buf::WarpAcc<C>, float[kWarpsPerBlock][kGroup<C>][M::head_dim]>
+                   warp_acc;
+    const unsigned t    = threadIdx.x;
+    const unsigned slot = kv_head * M::head_dim;
+    const float    n    = static_cast<float>(M::head_dim);
 
     // q_norm of both query heads and k_norm, then RoPE.
     float squares[kGroup<C> + 1] = {};
@@ -324,9 +355,9 @@ template <MegakernelConfig C>
 __device__ void attention_merge(unsigned kv_head, unsigned pos, const AttnPartial<C>* parts,
                                 typename C::Model::LayerTrace* out) {
     using M = typename C::Model;
-    __shared__ float max[kGroup<C>][kMembers<C>];
-    __shared__ float sum[kGroup<C>][kMembers<C>];
-    const unsigned   t = threadIdx.x;
+    __shared__ BlockArray<C, buf::MergeMax<C>, float[kGroup<C>][kMembers<C>]> max;
+    __shared__ BlockArray<C, buf::MergeSum<C>, float[kGroup<C>][kMembers<C>]> sum;
+    const unsigned t = threadIdx.x;
     // Members past this one saw no position yet.
     const unsigned members = min(kMembers<C>, pos / Grid<C>::warps_per_block + 1);
     // A group of many members has more partials to load than the block has threads.
@@ -533,9 +564,9 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     // per assertion; each kind's matrices are KindProven's.
     static_assert(whole_steps(M::Output::cols, M::Output::Format::step),
                   "the output matrix: its format's row-kernel step does not divide its width");
-    // Grid<C> proves that every KV head has a block, that its blocks fit an SM and that
-    // rows_of's products fit 32 bits, for any blocks per SM in its range, and its threads are
-    // what attention states it needs.
+    // Grid<C> proves that every KV head has a block, that a block may opt in to its shared
+    // memory, that its blocks fit an SM and that rows_of's products fit 32 bits, for any
+    // blocks per SM in its range, and its threads are what attention states it needs.
     static_assert(M::head_dim % warp_size == 0,
                   "head_dim is not a multiple of the warp size: attention gives each lane of a "
                   "warp head_dim / warp size of a head's dimensions");
@@ -549,10 +580,6 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
                   "general.alignment or a row's bytes is not a multiple of the alignment a "
                   "matrix's format reads its rows at");
     // What the GPU must hold.
-    static_assert(fits_static_shared_memory(kSharedBytes<C>),
-                  "the megakernel's static shared memory for this model is more than the 48 KB "
-                  "CUDA gives a block: its widest vector or its threads (n_head / n_head_kv * "
-                  "head_dim) are too many for this kernel");
     // shortcut: counts the weights and the State buffers (KV caches, recurrent states) only,
     // not the traces, the RoPE table or what the driver and other processes hold; count them
     // when a build comes within 1 GB.
@@ -569,10 +596,10 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     constexpr unsigned kWarpsPerBlock = Grid<C>::warps_per_block;
     // static: without it every thread rebuilds the table on its stack.
     static constexpr Offsets<C> offsets = kOffsets<C>;
-    __shared__ float            xs[kWidest<C>];
-    __shared__ float            scratch[kWarpsPerBlock];
-    const std::byte* const      base    = weights.base;
-    unsigned                    arrived = epoch; // what sync->arrived reaches at the next barrier
+    __shared__ BlockArray<C, buf::Xs<C>, float[kWidest<C>]>       xs;
+    __shared__ BlockArray<C, buf::Scratch, float[kWarpsPerBlock]> scratch;
+    const std::byte* const base    = weights.base;
+    unsigned               arrived = epoch; // what sync->arrived reaches at the next barrier
 
     // The embedding row, by one block.
     if (blockIdx.x == 0) {
@@ -604,8 +631,8 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     // it is strictly larger, so the first maximum wins, as in llama.cpp's greedy sampler.
     load_normed<C>(x, f32_at(base, offsets.output_norm), M::n_embd, xs, scratch);
     {
-        __shared__ float     warp_logit[kWarpsPerBlock];
-        __shared__ unsigned  warp_token[kWarpsPerBlock];
+        __shared__ BlockArray<C, buf::WarpLogit, float[kWarpsPerBlock]>    warp_logit;
+        __shared__ BlockArray<C, buf::WarpToken, unsigned[kWarpsPerBlock]> warp_token;
         const auto* const w    = offsets.output.row(base, 0);
         const Rows        mine = my_rows<C>(M::n_vocab);
         float             best = -INFINITY;
@@ -666,7 +693,8 @@ std::variant<Token<typename C::Model>, CudaError>
 launch(Megakernel<C>& m, Decoder<C>& d, Token<typename C::Model> token,
        const Trace<typename C::Model>* in) {
     assert(d.n_past < C::n_ctx);
-    megakernel<C><<<Grid<C>::blocks, Grid<C>::threads>>>(d.weights, d.trace.get(), in, d.k_cache.get(),
+    constexpr std::size_t kDynamic = kDynamicSharedBytes<C>;
+    megakernel<C><<<Grid<C>::blocks, Grid<C>::threads, kDynamic>>>(d.weights, d.trace.get(), in, d.k_cache.get(),
                                          d.v_cache.get(),
                                          d.rope.get() + std::size_t{d.n_past} * C::Model::head_dim,
                                          static_cast<AttnPartial<C>*>(m.partials.get()),
@@ -688,11 +716,17 @@ launch(Megakernel<C>& m, Decoder<C>& d, Token<typename C::Model> token,
 template <MegakernelConfig C>
 std::variant<Megakernel<C>, CudaError>
 Megakernel<C>::make(const VerifiedDevice<typename C::Gpu>&) {
+    constexpr int kDynamic = static_cast<int>(kDynamicSharedBytes<C>);
+    if constexpr (Grid<C>::dynamic_shared) {
+        // A block takes more than 48 KB of shared memory only once its kernel opts in.
+        MK_TRY(cudaFuncSetAttribute(megakernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    kDynamic));
+    }
     // A barrier waits for every block, so every block must be running. That holds only if
     // each SM can keep its share of the grid resident.
     int resident = 0;
-    MK_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, megakernel<C>,
-                                                         static_cast<int>(Grid<C>::threads), 0));
+    MK_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &resident, megakernel<C>, static_cast<int>(Grid<C>::threads), kDynamic));
     if (resident < static_cast<int>(Grid<C>::blocks_per_sm)) {
         return CudaError{"megakernel", "the GPU cannot keep the whole grid resident"};
     }
@@ -700,9 +734,13 @@ Megakernel<C>::make(const VerifiedDevice<typename C::Gpu>&) {
     // none declares would make the proof pass a grid that does not fit.
     cudaFuncAttributes kernel{};
     MK_TRY(cudaFuncGetAttributes(&kernel, megakernel<C>));
-    if (kernel.sharedSizeBytes != kSharedBytes<C>) {
+    if (!Grid<C>::dynamic_shared && kernel.sharedSizeBytes != Grid<C>::shared_bytes) {
         return CudaError{"megakernel", "its static shared memory is not the sum of the Block "
                                        "buffers its phases declare in phases.hpp"};
+    }
+    if (Grid<C>::dynamic_shared && kernel.sharedSizeBytes != 0) {
+        return CudaError{"megakernel", "it has static shared memory besides the dynamic shared "
+                                       "memory that holds the Block buffers its phases declare"};
     }
     Megakernel m;
     MK_TRY(device_new(m.sync, 1));

@@ -419,6 +419,10 @@ struct Grid {
     static_assert(!range.empty() || range.binds != Limit::ThreadsPerSm,
                   "no blocks per SM run the megakernel: the fewest that give every KV head a "
                   "block have more threads than the GPU's threads_per_sm");
+    static_assert(!range.empty() || range.binds != Limit::SharedPerBlock,
+                  "no blocks per SM run the megakernel: at the fewest that give every KV head a "
+                  "block, a block needs more shared memory than it may opt in to, the GPU's "
+                  "max_dynamic_shared_bytes");
     static_assert(!range.empty() || range.binds != Limit::SharedPerSm,
                   "no blocks per SM run the megakernel: the fewest that give every KV head a "
                   "block do not fit in the shared memory of one SM, the GPU's shared_per_sm");
@@ -429,6 +433,12 @@ struct Grid {
     static constexpr unsigned blocks_per_sm = range.clamp(C::preferred_blocks_per_sm);
     static constexpr unsigned blocks        = C::Gpu::sms * blocks_per_sm;
     static constexpr unsigned warps         = blocks * warps_per_block;
+
+    // A block's shared memory on this grid: every Block buffer of the step. Up to 48 KB they
+    // are __shared__ variables; past it, places in one array of dynamic shared memory.
+    static constexpr std::uint64_t shared_bytes =
+        fusion::shared_bytes(StepOps<C>{}, {blocks, warps_per_block});
+    static constexpr bool dynamic_shared = !fits_static_shared_memory(shared_bytes);
 };
 
 // The build's grid, as a Block buffer's size takes it.
