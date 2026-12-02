@@ -28,9 +28,10 @@ struct MegaSync {
 
 // The megakernel for configuration C. Its grid is Grid<C>: every SM of C::Gpu runs
 // Grid<C>::blocks_per_sm blocks, all resident at once, which the barriers rely on. It decodes
-// into a Decoder<C>, which owns the KV cache and the trace, and writes the tensors it
-// materializes into that trace: embd, Qcur, Kcur, Vcur, kqv_out, ffn_inp, ffn_swiglu, l_out
-// and result_output. The other fields of the trace are fused away and stay untouched.
+// into a Decoder<C>, which owns the KV cache, the recurrent state and the trace, and writes
+// the tensors it materializes into that trace: embd, result_output, and those each kind of
+// layer names in its megakernel_writes. The other fields of the trace are fused away and stay
+// untouched.
 template <MegakernelConfig C>
 struct Megakernel {
     using Model = typename C::Model;

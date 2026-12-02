@@ -39,7 +39,8 @@ difference per tensor and exits 1 when a limit is exceeded.
   positions, so the test restarts the sequence at position 0 each time it is full and feeds
   the first token again. Every decode returns a token, and every later pass's tokens equal
   the first pass's at the same position. It moves the barrier count so that it wraps at the
-  first barrier of step 5,000, and checks that it did. ctest gives it a 120 s timeout.
+  first barrier of step 5,000, and checks that it did. ctest gives it 120 s and 120 more for
+  each whole GB of the model file: 240 s for Qwen3-0.6B BF16, 720 s for Qwen3.5-9B Q4_K_M.
 
 ## How to get to it (user POV)
 
@@ -160,6 +161,28 @@ Preconditions:
   no stack, 17,664 bytes of shared memory and 8,976 SASS instructions (15,160 and 110
   registers with every kind inline; 4,632 and 109 for the same shape all in BF16). Not yet
   run on a GPU.
+- **Qwen3.5-9B (`qwen35`).** `/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf`:
+  24 gated delta-net layers and 8 gated attention layers in 6 kinds (by dtypes) and 24 runs,
+  Q4_K, Q5_K, Q6_K and Q8_0 matrices. Configure with `MODEL_GGUF` set to it in a build
+  directory of its own and build `forward` and `megakernel_test`. Measured on 2026-12-02,
+  compile only: no warning; ptxas gives the megakernel 142 registers, no spill, no stack, 0
+  bytes of static shared memory and 88,928 bytes of dynamic shared memory at one block of 256
+  threads per SM (66 blocks); 25,440 SASS instructions. Its recurrent state reaches the kernel
+  through a `__device__` variable that `launch` sets, not a parameter, so qwen3's kernel keeps
+  its signature and its SASS. `--megakernel --check` compares, besides `embd` and
+  `result_output`, each kind's `megakernel_writes` (`src/arch/qwen35.hpp`): for a delta-net
+  layer `qkv_mixed`, `z`, `beta_sigmoid`, `g`, `conv_out`, `delta_out`, `gated_norm`,
+  `attn_out`, `ffn_inp`, `ffn_swiglu`, `l_out`; for an attention layer `Qcur_full`, `Kcur`,
+  `Vcur`, `kqv_pregate` and `kqv_out` (both with the attention limits), and the network's
+  three. Measured on 2026-12-02 with the model's own 14 IDs
+  (`<build>/generated/model_tokens.txt`): `--generate 586`, 599 steps, every tensor within
+  the limits (worst: `g` 5.0e-6 and `ffn_swiglu` 5.0e-6 rel L2; `kqv_out` 4.4e-4), the token
+  equal at 599 of 599, largest KL 9.4e-11 nats. The recurrent state is read as zeros at
+  position 0 in both decoders, so the watchdog's restart at `n_past = 0` starts a sequence:
+  `megakernel_test` passed on 2026-12-02 in 355.6 s (10,000 steps, about 35 ms a step with
+  the host's read-back; not a speed measurement). `compute-sanitizer --tool memcheck` on
+  `--megakernel --generate 3` of those IDs: 0 errors; `--tool racecheck` on two steps of
+  `[0, 17717]`: 0 hazards, in 174 s.
 - **Capacity.** In a scratch copy (`git archive HEAD | tar -x -C $S/cap`), make one edit,
   then configure it for Qwen and build `engine`:
   - `sms = 1` in `Rtx4070TiSuper` (`src/config/gpu_catalogue.hpp`), configured with

@@ -39,6 +39,8 @@ struct Qwen3 {
     static constexpr std::uint32_t context_length = model::meta::qwen3::context_length;
     static constexpr float norm_eps  = model::meta::qwen3::attention::layer_norm_rms_epsilon;
     static constexpr float rope_base = model::meta::qwen3::rope::freq_base;
+    // RoPE turns every dimension of a head.
+    static constexpr std::uint32_t n_rot = head_dim;
 
     static constexpr Tensor      token_embd  = find(model::tensors, "token_embd.weight");
     static constexpr Tensor      output_norm = find(model::tensors, "output_norm.weight");
@@ -68,6 +70,9 @@ struct Qwen3 {
         using Down     = Matrix<FormatOf<D.down>, n_embd, n_ff>;
         using Matrices = std::tuple<Q, K, V, O, Gate, Up, Down>;
 
+        // The tensors of its trace that the megakernel writes; it fuses the others away.
+        static constexpr std::string_view megakernel_writes[] = {
+            "Qcur", "Kcur", "Vcur", "kqv_out", "ffn_inp", "ffn_swiglu", "l_out"};
         // Calls f(name, values) for every tensor of t, a layer's trace, in the order a step
         // computes them. The names are a tools/reference dump's.
         template <class T, class F>

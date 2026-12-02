@@ -259,15 +259,46 @@ G and H rows come before any qwen35 code; Q rows are qwen35 only. The smallest f
 |---|---|---|---|---|---|
 | G1 | **Done.** A kind names its phases and matrices. `BlockMatrices` asks only for a tuple of handles; `KindProven` names a matrix by its type, not its tensor | `phases.hpp`, `megakernel.cu`, `model_spec.hpp`, `qwen3.hpp` | a second kind is a type | SASS identical for 3 builds; `host_test` | yes |
 | G2 | **Done.** Offsets and trace from the architecture; `Trace` and `for_each_tensor` moved to `reference/trace.hpp` for a host test of a two-kind trace | `megakernel.cu`, `forward.{hpp,cu}`, `qwen3.hpp`, `apps/forward` | a kind has its own tensors and trace | SASS identical | yes |
-| G3 | **Done.** State per kind, fixed or per position; `for_each_layer` passes the run; `Step` keeps qwen3's two cache pointers, and a kind's own state pointers wait for Q2 | `effects.hpp`, `schedule.hpp`, `megakernel.cu`, `forward.cu` | slots and bytes for a fake two-kind model | SASS identical; `host_test` | yes |
-| G4 | **Done, GPU check owed.** Dynamic shared memory; the bound is a limit of `Grid`'s range (`SharedPerBlock`); a Qwen3-4B-shaped file is the first dynamic launch, before Q3 | `megakernel.cu`, `schedule.hpp` | a fake model over 48 KB compiles; one over 101,376 B fails | SASS identical; compile-fail test | yes; its first launch is Q3's |
+| G3 | **Done.** State per kind, fixed or per position; `for_each_layer` passes the run; `Step` keeps qwen3's two cache pointers, and a kind's own state pointers came with Q2 | `effects.hpp`, `schedule.hpp`, `megakernel.cu`, `forward.cu` | slots and bytes for a fake two-kind model | SASS identical; `host_test` | yes |
+| G4 | **Done.** Dynamic shared memory; the bound is a limit of `Grid`'s range (`SharedPerBlock`). The first dynamic launch was the 9B's, in Q2 (88,928 B, within tolerance; the Qwen3-4B-shaped file was not run) | `megakernel.cu`, `schedule.hpp` | a fake model over 48 KB compiles; one over 101,376 B fails | SASS identical; compile-fail test | yes; its first launch is Q2's |
 | H1 | `LlamaCpuConfig` quantizes the vector to Q8_K and Q8_0 | `forward.cu` | the 0.6B Q4_K_M and Q8_0 files, op by op, against llama.cpp | `kPerOpTolerance` | no: the reference runs on the GPU |
 | H2 | Done: token IDs per model; dump names per architecture | `tools/reference`, `tests/data`, `apps/gguf_architecture`, `CMakeLists.txt` | qwen3's fixtures unchanged | `run.sh` passes for the 0.6B | yes |
 | Q1 | **Done.** qwen35's phases declared: `GatedAttentionPhases` and `DeltaNetPhases`, with four buffers more than above, written and never read in a step, so a wrong op shows in the trace (`QkvMixed`, `GatedNorm`, `AttnOut`, `KqvPregate`); a reader of `SsmState` in the delta rule's phase fails to compile, by name | `phases.hpp`, `tests/megakernel` | `Valid`, 5 and 6 phases, 170 barriers, 32,768 B a position, 52,690,944 B fixed, 88,928 B, grid [1, 1], 5,093,179,392 B of matrices a step, for a fake qwen35 shape in the file's 24 runs | `host_test` | yes |
-| Q2 | `src/arch/qwen35.hpp`, device bodies, reference kernels | `src/arch/`, `megakernel.cu`, `forward.cu` | the 9B builds with every proof | warning-free; ptxas shows no spill | yes |
+| Q2 | **Done.** `src/arch/qwen35.hpp` (kinds `DeltaNet` and `Attention` from each layer's tensors, every tensor proven, kinds against `full_attention_interval`); the six phases' bodies; the reference's ops, a kernel each; see "Q2 as built" | `src/arch/`, `megakernel.cu`, `delta_net.hpp`, `forward.cu`, `effects.hpp`, `apps/forward` | the 9B builds with every proof; the megakernel matches the reference pass | warning-free; no spill (142 registers); qwen3's SASS identical | yes; its GPU checks ran (Q4) |
 | Q3 | The reference pass matches llama.cpp | the 9B's fixtures, fixes | each op of both kinds; the greedy text | per-op tolerance; greedy IDs equal | no |
-| Q4 | The 9B decodes through the megakernel | the verify skill's features | megakernel against reference; 10,000 steps | `kMegakernelTolerance`; the gate's numbers measured | no |
+| Q4 | **Done in part** (2026-12-02, with Q2's commit). The megakernel against the reference pass within `kMegakernelTolerance` at every phase over 600 positions (token equal 599 of 599, KL 9.4e-11); `megakernel_test`'s 10,000 steps (356 s); memcheck 0 errors (16 steps); racecheck 0 hazards (2 steps). **Owed:** the gate's numbers (speed), measured alone on the card | the verify skill's features | megakernel against reference; 10,000 steps | `kMegakernelTolerance`; the gate's numbers measured | no |
 | P1 | Optional: a shared arena per phase (C or D) | `effects.hpp`, `megakernel.cu` | 16 warps an SM | faster than B; qwen3's gate re-baselined | no |
+
+## Q2 as built
+
+Where the code departs from the sections above, and why. Measured on 2026-12-02.
+
+- **Trace names are the engine's.** A tensor's name is its role, the same in both decoders and
+  unique within a kind: `qkv_mixed`, `beta_sigmoid`, `g`, `conv_out`, `q_normed`, `k_normed`,
+  `delta_out` (llama.cpp's `attn_output` of a delta-net layer), `gated_norm`; `Qcur_full`,
+  `kqv_pregate`, and `kqv_out` for the gated output that `attn_output` multiplies.
+  `tools/reference/dump.cpp` maps llama.cpp's nodes to them. Each kind names the tensors the
+  megakernel writes (`megakernel_writes`), which `forward --megakernel --check` compares; that
+  list replaces `apps/forward`'s `kMaterialized`.
+- **The recurrent state reaches the kernel through a `__device__` variable** that `launch`
+  sets before each step, and `Step` carries a kind's state (`LayerState`: a KV cache, or
+  `ConvState` and `SsmState` at the layer's slot). Both ways through a kernel parameter
+  changed qwen3's SASS: a parameter of its own changes the kernel's mangled name, and one body
+  shared by two kernels (`__forceinline__`) reordered the embedding loop's address arithmetic,
+  so ptxas numbered the Q8_0 and Q4_K_M builds' registers otherwise.
+- **Position 0 reads the recurrent state as zeros**, in both decoders, as llama.cpp starts a
+  sequence: `n_past = 0` restarts a sequence for the recurrent state as for the KV cache, which
+  the watchdog relies on.
+- **The gated norm is warp-level** (a warp a value head), so `DeltaOutPhase` fills no
+  `Scratch`; it writes `GatedNorm` from block 0 and `AttnOut` by rows, for the trace.
+- **The design said nvcc evaluates the step's proofs; for the file's 6 kinds it did not.**
+  `effects.hpp`'s `Unique` recursed once a buffer access, about 350 deep, and nvcc's front end
+  stopped with "excessive recursion"; it now takes eight a level (same result, same order).
+- **H6 over every `Rows<n>`.** The kernel's list of widths that `rows_of` must partition
+  (qwen3's) became `rows_partitioned`, over every `Rows<n>` of the step's effects.
+- **The reference pass's attention layer** norms each head's Q half in place in `Qcur_full`,
+  and multiplies by the gate from there: llama.cpp's `Qcur` and `gate` split are views, which
+  the dumper cannot take.
 
 ## Memory
 

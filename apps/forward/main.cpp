@@ -23,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -60,9 +61,10 @@ constexpr Tolerance kExactTolerance{.rel_l2 = 5e-2, .one_minus_cos = 1e-3, .kl =
 // The megakernel against the reference pass, phase by phase: only the order of sums
 // differs. Measured worst over 600 positions: rel L2 5.7e-6, 1-cosine 2.4e-12, KL 1.6e-10.
 constexpr Tolerance kMegakernelTolerance{.rel_l2 = 5e-5, .one_minus_cos = 1e-10, .kl = 2e-9};
-// kqv_out has its own limits. K and V are rounded to BF16 on their way into the cache, so a
-// sum in another order can move a cache entry by one BF16 step. Measured worst: rel L2
-// 1.3e-3, 1-cosine 8.0e-7. With an F32 cache it is 3.7e-6, like the other tensors.
+// kqv_out (and a gated attention's kqv_pregate) has its own limits. K and V are rounded to
+// BF16 on their way into the cache, so a sum in another order can move a cache entry by one
+// BF16 step. Measured worst: rel L2 1.3e-3, 1-cosine 8.0e-7. With an F32 cache it is 3.7e-6,
+// like the other tensors.
 constexpr Tolerance kMegakernelAttentionTolerance{.rel_l2 = 5e-3, .one_minus_cos = 5e-6, .kl = 0};
 
 struct Options {
@@ -223,6 +225,17 @@ std::expected<mk::DeviceWeights, std::string> load_weights(const std::string& mo
     return std::move(std::get<mk::Upload>(uploaded).weights);
 }
 
+// Whether the megakernel writes tensor `name` of layer `layer`: those its kind's
+// megakernel_writes names, and embd. It fuses the others away.
+bool megakernel_writes(int layer, std::string_view name) {
+    bool writes = layer < 0 && name == "embd";
+    mk::for_each_layer(Model::Runs{}, [&]<class R>(std::type_identity<R>, std::uint32_t l) {
+        writes = writes || (static_cast<int>(l) == layer &&
+                            std::ranges::contains(R::kind::megakernel_writes, name));
+    });
+    return writes;
+}
+
 // The megakernel decodes. With --check, the reference pass decodes the same tokens first
 // and the megakernel runs each phase on the reference's operands.
 int run_megakernel(const Options& o, const std::vector<Token>* prompt) {
@@ -268,9 +281,6 @@ int run_megakernel(const Options& o, const std::vector<Token>* prompt) {
     auto& reference = std::get<mk::Decoder<C>>(made_reference);
     auto& kernel    = std::get<mk::Megakernel<C>>(made_kernel);
 
-    // The tensors the megakernel writes. It fuses the others away.
-    constexpr std::string_view kMaterialized[] = {"embd",    "Qcur",    "Kcur",       "Vcur",
-                                                  "kqv_out", "ffn_inp", "ffn_swiglu", "l_out"};
     const auto                 ours = std::make_unique<Trace>();
     const auto                 ref  = std::make_unique<Trace>();
     std::vector<Token>         generated;
@@ -308,7 +318,7 @@ int run_megakernel(const Options& o, const std::vector<Token>* prompt) {
         std::size_t at = 0;
         mk::for_each_tensor(std::as_const(*ours), [&](int layer, std::string_view name,
                                                       std::span<const float> values) {
-            if (std::ranges::contains(kMaterialized, name)) {
+            if (megakernel_writes(layer, name)) {
                 table.add(pos, layer, name, values, theirs[at]);
             }
             ++at;
@@ -336,8 +346,9 @@ int run_megakernel(const Options& o, const std::vector<Token>* prompt) {
     for (const Row& r : table.rows) {
         std::println("  {:<14} {:>7} {:>10.2e} {:>10.2e} {:>10.2e}  {}", r.name, r.tensors,
                      r.max_abs, r.rel_l2, 1 - r.cosine, r.worst);
-        const Tolerance& tol = r.name == "kqv_out" ? kMegakernelAttentionTolerance
-                                                   : kMegakernelTolerance;
+        const Tolerance& tol = r.name == "kqv_out" || r.name == "kqv_pregate"
+                                   ? kMegakernelAttentionTolerance
+                                   : kMegakernelTolerance;
         ok = ok && r.rel_l2 <= tol.rel_l2 && 1 - r.cosine <= tol.one_minus_cos;
     }
     std::println("logits: the megakernel's token is the reference's at {} of {} positions, "

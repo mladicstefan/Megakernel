@@ -443,14 +443,33 @@ struct BlockThreads {
 
 // H0, identity: the proofs compare buffers by id_of, a hash, so no two buffer types of a
 // schedule may share one. The buffers of S, each once, in first-seen order:
+template <class Seen, class B>
+struct Append;
+template <class... Us, class B>
+struct Append<std::tuple<Us...>, B> {
+    using type =
+        std::conditional_t<(std::is_same_v<B, Us> || ...), std::tuple<Us...>, std::tuple<Us..., B>>;
+};
+template <class Seen, class B>
+using AppendT = typename Append<Seen, B>::type;
 template <class Seen, class... Bs>
 struct Unique {
     using type = Seen;
 };
-template <class... Us, class B, class... Bs>
-struct Unique<std::tuple<Us...>, B, Bs...> {
+template <class Seen, class B, class... Bs>
+struct Unique<Seen, B, Bs...> {
+    using type = typename Unique<AppendT<Seen, B>, Bs...>::type;
+};
+// Eight at a time, so the recursion is an eighth as deep: nvcc's front end refuses a chain of
+// instantiations as long as the buffers of a step of six kinds of layer (about 350).
+template <class Seen, class B0, class B1, class B2, class B3, class B4, class B5, class B6,
+          class B7, class... Bs>
+struct Unique<Seen, B0, B1, B2, B3, B4, B5, B6, B7, Bs...> {
     using type = typename Unique<
-        std::conditional_t<(std::is_same_v<B, Us> || ...), std::tuple<Us...>, std::tuple<Us..., B>>,
+        AppendT<AppendT<AppendT<AppendT<AppendT<AppendT<AppendT<AppendT<Seen, B0>, B1>, B2>, B3>, B4>,
+                                        B5>,
+                                B6>,
+                        B7>,
         Bs...>::type;
 };
 template <class E>

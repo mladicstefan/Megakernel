@@ -560,6 +560,25 @@ constexpr std::uint32_t first_slot = slots_before<C, S>(typename C::Model::Runs{
 template <MegakernelConfig C, class S>
 constexpr std::uint32_t slots = slots_before<C, S>(typename C::Model::Runs{}, C::Model::n_layer);
 
+// Whether a kind's layer keeps a state of a fixed size: a recurrent state.
+template <MegakernelConfig C, class B>
+constexpr bool kKeepsFixedState = fusion::fixed_bytes(fusion::BuffersOf<LayerOps<C, B>>{}) > 0;
+
+// H6 on a grid of `warps` warps: every Rows<n> that the effects of schedule S name gives each
+// of its n rows exactly one warp, as rows_of splits them.
+template <class S>
+constexpr bool rows_partitioned(unsigned warps) {
+    const auto& v = fusion::Flat<S>::values;
+    for (unsigned i = 0; i < fusion::Flat<S>::accesses; ++i) {
+        const fusion::Part p = v.acc[i].part;
+        if (p.over == fusion::Over::Rows &&
+            !partitions(rows_of, static_cast<unsigned>(p.n), warps)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // What every slot of a step's State buffers holds: of a fixed size, and per position.
 template <MegakernelConfig C>
 constexpr std::uint64_t kStateBytesFixed = fusion::state_bytes_fixed(StepOps<C>{});
