@@ -56,7 +56,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   minimum; a launch's barriers, a block's threads, shared memory and each Block buffer's
   place in one dynamic array, state bytes per position and of a fixed size, and traffic,
   derived from the effects), `phases.hpp` (the megakernel's
-  buffers, its phases' effects, matrices and threads, the phase lists kinds name, and a
+  buffers, its phases' effects, matrices and threads, the phase lists kinds name (qwen3's
+  `LayerPhases`, qwen35's `GatedAttentionPhases` and `DeltaNetPhases`), and a
   decode step's schedule, one run of a kind's phases for each run of the model: the one
   description of what each phase touches; `megakernel.cu` defines what
   each runs, out of line per kind when a model has more than one; a State buffer's slots,

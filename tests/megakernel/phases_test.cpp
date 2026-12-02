@@ -486,6 +486,169 @@ TEST(State, TheDeviceMemoryProofTakesTheFixedStateOffTheCache) {
     EXPECT_FALSE(mk::fits_device<TwoStates>(Gpu::device_memory - (11u << 20) + 1, 0));
 }
 
+// A made-up model of Qwen3.5-9B's numbers (docs/QWEN35.md), its layers in the Q4_K_M file's 24
+// runs of 6 kinds: gated delta-net layers with down in Q6_K or Q4_K, and gated attention layers
+// with V and down each in Q6_K or Q4_K. The declarations read no tensor.
+template <class FDown>
+struct DeltaKind {
+    using Phases   = mk::DeltaNetPhases;
+    using Qkv      = mk::Matrix<mk::Q5_K, 8192, 4096>;
+    using Z        = mk::Matrix<mk::Q4_K, 4096, 4096>;
+    using Beta     = mk::Matrix<mk::Q8_0, 32, 4096>;
+    using Alpha    = Beta;
+    using SsmOut   = mk::Matrix<mk::Q5_K, 4096, 4096>;
+    using Gate     = mk::Matrix<mk::Q4_K, 12288, 4096>;
+    using Up       = Gate;
+    using Down     = mk::Matrix<FDown, 4096, 12288>;
+    using Matrices = std::tuple<Qkv, Z, Beta, Alpha, SsmOut, Gate, Up, Down>;
+};
+template <class FV, class FDown>
+struct AttnKind {
+    using Phases   = mk::GatedAttentionPhases;
+    using Q        = mk::Matrix<mk::Q4_K, 2 * 16 * 256, 4096>;
+    using K        = mk::Matrix<mk::Q4_K, 4 * 256, 4096>;
+    using V        = mk::Matrix<FV, 4 * 256, 4096>;
+    using O        = mk::Matrix<mk::Q4_K, 4096, 16 * 256>;
+    using Gate     = mk::Matrix<mk::Q4_K, 12288, 4096>;
+    using Up       = Gate;
+    using Down     = mk::Matrix<FDown, 4096, 12288>;
+    using Matrices = std::tuple<Q, K, V, O, Gate, Up, Down>;
+};
+using D0 = DeltaKind<mk::Q6_K>;
+using D2 = DeltaKind<mk::Q4_K>;
+using A1 = AttnKind<mk::Q6_K, mk::Q6_K>;
+using A3 = AttnKind<mk::Q6_K, mk::Q4_K>;
+using A4 = AttnKind<mk::Q4_K, mk::Q4_K>;
+using A5 = AttnKind<mk::Q4_K, mk::Q6_K>;
+template <class K, std::uint32_t First, std::uint32_t Count = 1>
+using At = mk::LayerRun<K, First, Count>;
+// Read from the file's header with gguf-py: (first, count, kind).
+using Qwen35Runs =
+    mk::LayerRuns<At<D0, 0, 3>, At<A1, 3>, At<D2, 4, 2>, At<D0, 6>, At<A3, 7>, At<D2, 8>,
+                  At<D0, 9>, At<D2, 10>, At<A3, 11>, At<D0, 12>, At<D2, 13, 2>, At<A1, 15>,
+                  At<D2, 16, 2>, At<D0, 18>, At<A4, 19>, At<D2, 20>, At<D0, 21>, At<D2, 22>,
+                  At<A4, 23>, At<D0, 24>, At<D2, 25, 2>, At<A1, 27>, At<D0, 28, 3>, At<A5, 31>>;
+struct Qwen35Shape {
+    static constexpr std::uint32_t n_layer = 32, n_embd = 4096, n_ff = 12288, n_head = 16,
+                                   n_head_kv = 4, head_dim = 256, n_vocab = 248320,
+                                   context_length = 262144;
+    static constexpr std::uint32_t n_rot = 64, conv_kernel = 4, n_k_heads = 16, n_v_heads = 32,
+                                   delta_dim = 128;
+    static constexpr float      norm_eps = 1e-6f, rope_base = 1e7f;
+    static constexpr mk::Tensor token_embd{}, output_norm{}, output{};
+    static constexpr Layer      layers[n_layer]{};
+    using Output = mk::Matrix<mk::Q6_K, n_vocab, n_embd>;
+    using Runs   = Qwen35Runs;
+};
+using Qwen35 = mk::EngineConfig<Qwen35Shape, Gpu>;
+static_assert(mk::holds_layers(Qwen35Runs{}, 32));
+static_assert(mk::every_kind_has_matrices(Qwen35Runs{}));
+
+TEST(Qwen35, TheStepHoldsEveryProof) {
+    using Once = mk::fusion::Once<mk::StepOps<Qwen35>>;
+    // The embedding, each of the 6 kinds' layers once (5 or 6 phases), the logits and the pick.
+    EXPECT_EQ(mk::fusion::ops_of<Once>, 1u + 2 * 5 + 4 * 6 + 2);
+    EXPECT_EQ(mk::fusion::first_violation<Once>().kind, Hazard::None);
+    EXPECT_TRUE(mk::fusion::DistinctIds<Once>::ok);
+}
+
+// Of kind K's layer, the generator finds its Phases' cut, and no cut has fewer phases.
+template <class K>
+void expect_qwen35_cut(unsigned phases) {
+    using Ops = mk::LayerOps<Qwen35, K>;
+    EXPECT_TRUE(mk::fusion::greedy_cut<Ops>() == mk::fusion::Flat<Ops>::values.written);
+    EXPECT_EQ(mk::fusion::min_phases<Ops>(), phases);
+    EXPECT_EQ(K::Phases::count, phases);
+}
+
+TEST(Qwen35, ADeltaNetLayerIsFivePhasesAndAnAttentionLayerSix) {
+    expect_qwen35_cut<D0>(5);
+    expect_qwen35_cut<D2>(5);
+    expect_qwen35_cut<A1>(6);
+    expect_qwen35_cut<A3>(6);
+    expect_qwen35_cut<A4>(6);
+    expect_qwen35_cut<A5>(6);
+    // 2 + 24 x 5 + 8 x 6.
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen35>{}), 170u);
+}
+
+TEST(Qwen35, TheDeltaRuleCannotJoinTheProjectionsPhase) {
+    // It reads all of q, k and v after the convolution, which other blocks' warps still write.
+    using Fused = std::tuple<mk::PhaseOp<mk::DeltaInPhase, Qwen35, D0>,
+                             mk::PhaseOp<mk::DeltaRulePhase, Qwen35, D0>>;
+    const mk::fusion::Violation v = mk::fusion::first_violation<Fused>();
+    EXPECT_EQ(v.kind, Hazard::Flow);
+    EXPECT_EQ(v.b, 1u);
+    EXPECT_EQ(v.access, 0u); // its read of ConvOut
+}
+
+// A snapshot of the recurrent state: it reads every row of it.
+struct SnapshotPhase {
+    template <mk::MegakernelConfig C>
+    using effects = mk::fusion::Effects<mk::fusion::Rd<mk::buf::SsmState<C>>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = 0;
+};
+
+TEST(Qwen35, NoReaderOfTheStateSharesAPhaseWithItsUpdate) {
+    // Other blocks' warps rewrite in place rows the snapshot still reads, or has yet to read.
+    using Before = std::tuple<mk::PhaseOp<SnapshotPhase, Qwen35, D0>,
+                              mk::PhaseOp<mk::DeltaRulePhase, Qwen35, D0>>;
+    const mk::fusion::Violation before = mk::fusion::check_phases<Before>({{true, false}});
+    EXPECT_EQ(before.kind, Hazard::Anti);
+    EXPECT_EQ(before.access, 3u); // the rule's update of SsmState
+    using After = std::tuple<mk::PhaseOp<mk::DeltaRulePhase, Qwen35, D0>,
+                             mk::PhaseOp<SnapshotPhase, Qwen35, D0>>;
+    EXPECT_EQ(mk::fusion::check_phases<After>({{true, false}}).kind, Hazard::Flow);
+    // With a barrier between them, both orders hold.
+    EXPECT_EQ(mk::fusion::check_phases<Before>({{true, true}}).kind, Hazard::None);
+}
+
+TEST(Qwen35, StateIsTheKvCacheOfEightLayersAndTheRecurrentStateOf24) {
+    // K and V of 4 heads of 256 dimensions in BF16, for the 8 attention layers.
+    EXPECT_EQ(mk::kStateBytesPerPos<Qwen35>, 8u * 2 * 4 * 256 * 2);
+    EXPECT_EQ(mk::kStateBytesPerPos<Qwen35>, 32768u);
+    // 3 x 8,192 floats of convolution state and 32 x 128 x 128 of delta-rule state a layer.
+    EXPECT_EQ(mk::kStateBytesFixed<Qwen35>, 24u * (4 * 3 * 8192 + 4 * 32 * 128 * 128));
+    EXPECT_EQ(mk::kStateBytesFixed<Qwen35>, 52690944u);
+    EXPECT_EQ((mk::slots<Qwen35, mk::buf::KvCache<Qwen35>>), 8u);
+    EXPECT_EQ((mk::slots<Qwen35, mk::buf::SsmState<Qwen35>>), 24u);
+    EXPECT_EQ((mk::slots<Qwen35, mk::buf::ConvState<Qwen35>>), 24u);
+    // Layer 31 is the eighth attention layer, layer 30 the 24th delta-net layer.
+    EXPECT_EQ((mk::first_slot<Qwen35, mk::buf::KvCache<Qwen35>, At<A5, 31>>), 7u);
+    EXPECT_EQ((mk::first_slot<Qwen35, mk::buf::SsmState<Qwen35>, At<D0, 28, 3>>), 21u);
+    EXPECT_EQ((mk::first_slot<Qwen35, mk::buf::KvCache<Qwen35>, At<D2, 13, 2>>), 3u);
+    // 4,096 positions fit the card beside 5.67 GB of weights: (16,764,764,160 - weights - fixed
+    // state) / 32,768 positions.
+    EXPECT_TRUE(mk::fits_device<Qwen35>(5669554176, 262144));
+}
+
+TEST(Qwen35, ABlockIsAThreadPerHeadDimensionAndOneFitsAnSm) {
+    EXPECT_EQ(mk::Grid<Qwen35>::threads, 256u);
+    // Xs (12,288 floats), Scratch, attention's buffers and the pick's: past 48 KB.
+    EXPECT_EQ(mk::Grid<Qwen35>::shared_bytes, 88928u);
+    EXPECT_TRUE(mk::Grid<Qwen35>::dynamic_shared);
+    // A second block per SM does not fit 102,400 bytes, so the preferred 2 moves to 1.
+    EXPECT_EQ(mk::Grid<Qwen35>::range.lowest, 1u);
+    EXPECT_EQ(mk::Grid<Qwen35>::range.highest, 1u);
+    EXPECT_EQ(mk::Grid<Qwen35>::range.binds, mk::Limit::SharedPerSm);
+    EXPECT_EQ(mk::Grid<Qwen35>::blocks, 66u);
+    // 16 members a KV head: 4 x 16 floats each for the merge's maxima and sums.
+    EXPECT_EQ(mk::buf::MergeMax<Qwen35>::bytes(mk::shape_of<Qwen35>), 256u);
+    EXPECT_EQ(mk::buf::WarpAcc<Qwen35>::bytes(mk::shape_of<Qwen35>), 32768u);
+}
+
+TEST(Qwen35, AStepStreamsEveryMatrixOfTheFileButTheEmbedding) {
+    constexpr std::uint64_t pos = 100;
+    const mk::fusion::Traffic t =
+        mk::fusion::traffic(mk::StepOps<Qwen35>{}, mk::shape_of<Qwen35>, pos);
+    // The file's tensor bytes, 5,669,554,176, less its F32 tensors (4,245,504) and token_embd
+    // (572,129,280), read with gguf-py.
+    EXPECT_EQ(t.weights, 5093179392u);
+    // The caches to the position, and the recurrent states whole.
+    EXPECT_EQ(t.state, pos * 32768 + 52690944);
+}
+
 TEST(Kinds, ASecondKindStreamsItsOwnMatrices) {
     const mk::fusion::Traffic t =
         mk::fusion::traffic(mk::StepOps<TwoKinds>{}, mk::shape_of<TwoKinds>, kGatePos);

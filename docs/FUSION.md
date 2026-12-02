@@ -268,7 +268,7 @@ One branch, commit and pull request per feature, stacked in this order; 1 and 2 
 | 11 | Q4_K, Q5_K, Q6_K, one pull request each; a Qwen3-0.6B Q4_K_M exercises mixed runs | per-format read rate measured |
 | 12 | **Done.** Architecture by header presence | configure tests |
 | 13 | **Done in part.** Prices with their source on GPU types (`Rate`, `CostModel`; unmeasured on `Rtx5070` and `DetectedGpu`); traffic per op from the effects and the matrix handles (`fusion::traffic`); the floor, `predict` and merge dominance in `src/megakernel/cost.hpp`; the `cost` tool, which the gate runs. **Owed:** the gate's first run on the GPU; the barrier-per-op differential build, which compares a build with itself until phases split into ops; per-format read rates (feature 11) | measured <= predicted + residual |
-| 14 | qwen35: architecture header, delta-net ops, its own attention op, dynamic shared memory, state in the memory proof, reference pass, llama.cpp dump. The design and its features in landing order: `docs/QWEN35.md` | the 9B file decodes |
+| 14 | qwen35: architecture header, delta-net ops, its own attention op, dynamic shared memory, state in the memory proof, reference pass, llama.cpp dump. The design and its features in landing order: `docs/QWEN35.md`. **In progress:** G1 to G4, H2 and Q1 done (qwen35's phases proven on the host) | the 9B file decodes |
 | 15 | Optional: cooperative launch | gate unchanged |
 
 **The gate** (`docs/ARCHITECTURE.md`, "The migration"): 123 registers, no spills, 23,008 B of

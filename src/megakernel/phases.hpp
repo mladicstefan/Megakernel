@@ -25,6 +25,14 @@ constexpr unsigned kGroup = C::Model::n_head / C::Model::n_head_kv; // query hea
 // The longest vector xs holds.
 template <MegakernelConfig C>
 constexpr unsigned kWidest = std::max({C::Model::n_embd, kQ<C>, C::Model::n_ff});
+// A gated delta net's widths: its q and its k (key heads of delta_dim), its v and its output
+// (value heads of delta_dim), and the channels of its convolution, q, k and v stacked.
+template <MegakernelConfig C>
+constexpr unsigned kKeyDim = C::Model::n_k_heads * C::Model::delta_dim;
+template <MegakernelConfig C>
+constexpr unsigned kValueDim = C::Model::n_v_heads * C::Model::delta_dim;
+template <MegakernelConfig C>
+constexpr unsigned kConvChannels = 2 * kKeyDim<C> + kValueDim<C>;
 
 // Attention splits a grid of `blocks` by KV head: block b works for KV head b % n_head_kv, as
 // its member b / n_head_kv. Every KV head gets the same number of members, so up to
@@ -107,12 +115,85 @@ struct Token { // the step's most likely next token
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
 };
 
+// A gated attention's Q and gate projection: each query head's Q, then its gate.
+template <MegakernelConfig C>
+struct QG {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * 2 * kQ<C>;
+    }
+};
+struct KqvPregate { // gated attention before its gate, kept to tell the two apart
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+// A gated delta net's buffers. Its projection of the stream to q, k and v, before the
+// convolution; kept to tell the two apart.
+struct QkvMixed {
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+template <MegakernelConfig C>
+struct ConvOut { // q, k and v after the convolution and SiLU
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kConvChannels<C>;
+    }
+};
+template <MegakernelConfig C>
+struct Z { // the output's gate
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kValueDim<C>;
+    }
+};
+template <MegakernelConfig C>
+struct Beta { // each value head's write strength, through a sigmoid
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * C::Model::n_v_heads;
+    }
+};
+template <MegakernelConfig C>
+struct Decay { // g: the log of each value head's decay of its state
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * C::Model::n_v_heads;
+    }
+};
+template <MegakernelConfig C>
+struct CoreOut { // the delta rule's output, before its gated norm
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    static constexpr std::uint64_t bytes(fusion::GridShape) {
+        return sizeof(float) * kValueDim<C>;
+    }
+};
+struct GatedNorm { // the gated norm of the delta rule's output, kept by block 0
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+struct AttnOut { // the mixer's output projection, before the residual
+    static constexpr fusion::Scope scope = fusion::Scope::Grid;
+};
+
 // The layer's K and V of every earlier position: it outlives the step.
 template <MegakernelConfig C>
 struct KvCache {
     static constexpr fusion::Scope scope = fusion::Scope::State;
     static constexpr std::uint64_t bytes_per_position =
         2 * std::uint64_t{kKvPerPos<C>} * sizeof(typename C::Kv::Bits);
+};
+// A gated delta net's recurrent state, of a fixed size, F32 as llama.cpp keeps it. Its
+// convolution's: the last conv_kernel - 1 inputs of each channel, channel by channel.
+template <MegakernelConfig C>
+struct ConvState {
+    static constexpr fusion::Scope scope = fusion::Scope::State;
+    static constexpr std::uint64_t bytes =
+        sizeof(float) * std::uint64_t{C::Model::conv_kernel - 1} * kConvChannels<C>;
+};
+// And its delta rule's: a delta_dim x delta_dim matrix for each value head, row by row.
+template <MegakernelConfig C>
+struct SsmState {
+    static constexpr fusion::Scope scope = fusion::Scope::State;
+    static constexpr std::uint64_t bytes =
+        sizeof(float) * std::uint64_t{kValueDim<C>} * C::Model::delta_dim;
 };
 
 // Shared memory, one __shared__ array each, in the order the kernel declares them. Each is a
@@ -295,6 +376,95 @@ struct DownPhase {
     static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::Down>;
 };
 
+// A gated attention (qwen35's): Q, its gate, K and V of the normed stream.
+struct GatedQkvPhase {
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>,
+                                    fusion::Wr<buf::QG<C>, fusion::Rows<2 * kQ<C>>>,
+                                    fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
+                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>,
+                                    Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights =
+        fusion::matrix_bytes<typename Ms::Q, typename Ms::K, typename Ms::V>;
+};
+
+// Its softmax parts: AttentionPartPhase's, with one thread per dimension of a head.
+struct GatedAttentionPartPhase {
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::QG<C>>, fusion::Rd<buf::Kcur<C>>,
+                                    fusion::Rd<buf::Vcur<C>>, fusion::Rd<buf::KvCache<C>>,
+                                    fusion::Up<buf::KvCache<C>, fusion::Units<C::Model::n_head_kv>>,
+                                    fusion::Wr<buf::Partials, fusion::PerBlock>,
+                                    Fill<buf::AttnQ<C>>, Fill<buf::AttnK<C>>, Fill<buf::AttnV<C>>,
+                                    Fill<buf::WarpMax<C>>, Fill<buf::WarpSum<C>>,
+                                    Fill<buf::WarpAcc<C>>, Fill<buf::Scratch>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = 0;
+    template <MegakernelConfig C>
+    static constexpr unsigned threads = C::Model::head_dim;
+};
+
+// Its merge, which multiplies each output by the sigmoid of its gate.
+struct GatedAttentionMergePhase {
+    template <MegakernelConfig C>
+    using effects =
+        fusion::Effects<fusion::Rd<buf::Partials, fusion::Units<C::Model::n_head_kv>>,
+                        fusion::Rd<buf::QG<C>>,
+                        fusion::Wr<buf::KqvPregate, fusion::Units<C::Model::n_head_kv>>,
+                        fusion::Wr<buf::KqvOut<C>, fusion::Units<C::Model::n_head_kv>>,
+                        Fill<buf::MergeMax<C>>, Fill<buf::MergeSum<C>>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = 0;
+    template <MegakernelConfig C>
+    static constexpr unsigned threads = C::Model::head_dim;
+};
+
+// A gated delta net (qwen35's): its projections of the normed stream and its convolution. The
+// warp that computes row c of q, k and v stacked convolves channel c and owns its state.
+struct DeltaInPhase {
+    template <MegakernelConfig C>
+    using effects =
+        fusion::Effects<fusion::Rd<buf::Residual<C>>,
+                        fusion::Wr<buf::QkvMixed, fusion::Rows<kConvChannels<C>>>,
+                        fusion::Wr<buf::ConvOut<C>, fusion::Rows<kConvChannels<C>>>,
+                        fusion::Up<buf::ConvState<C>, fusion::Rows<kConvChannels<C>>>,
+                        fusion::Wr<buf::Z<C>, fusion::Rows<kValueDim<C>>>,
+                        fusion::Wr<buf::Beta<C>, fusion::Rows<C::Model::n_v_heads>>,
+                        fusion::Wr<buf::Decay<C>, fusion::Rows<C::Model::n_v_heads>>,
+                        Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights =
+        fusion::matrix_bytes<typename Ms::Qkv, typename Ms::Z, typename Ms::Beta,
+                             typename Ms::Alpha>;
+};
+
+// The delta rule. The warp that owns row r of the value heads' states, stacked, rewrites it in
+// place and writes output r; it normalizes its head's q and k itself.
+struct DeltaRulePhase {
+    template <MegakernelConfig C>
+    using effects = fusion::Effects<fusion::Rd<buf::ConvOut<C>>, fusion::Rd<buf::Beta<C>>,
+                                    fusion::Rd<buf::Decay<C>>,
+                                    fusion::Up<buf::SsmState<C>, fusion::Rows<kValueDim<C>>>,
+                                    fusion::Wr<buf::CoreOut<C>, fusion::Rows<kValueDim<C>>>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = 0;
+};
+
+// The gated RMSNorm of each value head, which every block computes as it loads the output for
+// ssm_out, and ssm_out added to the residual stream.
+struct DeltaOutPhase {
+    template <MegakernelConfig C>
+    using effects =
+        fusion::Effects<fusion::Rd<buf::CoreOut<C>>, fusion::Rd<buf::Z<C>>,
+                        fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
+                        Fill<buf::Xs<C>>, fusion::Wr<buf::GatedNorm, fusion::One>,
+                        fusion::Wr<buf::AttnOut, fusion::Rows<C::Model::n_embd>>,
+                        fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::SsmOut>;
+};
+
 // The phases before and after the layers, which the kernel runs inline. The embedding row, by
 // block 0.
 struct EmbedPhase {
@@ -334,6 +504,10 @@ struct PhaseList {
 // A layer of attention and a SwiGLU feed-forward network: a qwen3 layer.
 using LayerPhases = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
                               FfnPhase, DownPhase>;
+// qwen35's two: a gated attention, and a gated delta net, each with the feed-forward network.
+using GatedAttentionPhases = PhaseList<GatedQkvPhase, GatedAttentionPartPhase,
+                                       GatedAttentionMergePhase, OutputPhase, FfnPhase, DownPhase>;
+using DeltaNetPhases = PhaseList<DeltaInPhase, DeltaRulePhase, DeltaOutPhase, FfnPhase, DownPhase>;
 
 // A phase as effects.hpp's proofs take it: its effects and the threads it needs for
 // configuration C, and the weights of the matrices Ms names, asked only of a model with matrix
