@@ -18,6 +18,14 @@ reports that output next to the baseline below and stays inside the limits.
   Each run must exit 0 and start with the tokens of
   `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/greedy.txt`,
   or the gate fails.
+- `gate-cost`: the build's `cost` tool (`apps/cost/main.cpp`, host code, no GPU) prints the
+  cost model's numbers for the measured positions (0 to steps - 1), each labelled: the bytes a
+  step reads, the floor (proven: compulsory bytes at the specification's peak rate), the
+  prediction (estimated: the bytes at the measured read rate plus every barrier at its
+  measured bound) and the GPU's `gate_residual` (measured: what the model does not see). The
+  gate fails when the median passes predicted + residual or falls under the floor. A GPU with
+  unmeasured prices prints `unmeasured` and checks nothing. Run alone it needs no GPU:
+  `<engine-build>/cost 141` prints the same numbers without a check.
 - `gate-limits`: a change stays inside these, against the baseline:
 
   | Number | Baseline (measured on `master` 38bb3ad, 2026-11-26) | Limit |
@@ -27,6 +35,7 @@ reports that output next to the baseline below and stays inside the limits.
   | smem | 23,008 bytes static | the same |
   | sass | 5,848 instructions | within 1% (5,790 to 5,906) |
   | ms/step | 2.269 median (2.268 to 2.275), 141 steps | median at most 2.33 |
+  | cost | floor 1.786 ms, predicted 2.066 ms, residual 0.260 ms (2.263 ms measured on 2026-12-01) | median at most predicted + residual, 2.326 ms, and at least the floor |
 
   A change that moves a number on purpose says why in its commit, and that number becomes
   the next baseline.
@@ -45,12 +54,13 @@ Preconditions:
 - `RUN_ID=<id> $V engine models/Qwen_Qwen3-0.6B-bf16.gguf` has built the engine in this run.
 
 - **Gate.** Run `RUN_ID=<id> $V gate`. It builds `forward` if needed (`gate.build.log`) and
-  prints six lines: the tree it measured, then `registers`, `spills`, `smem`, `sass` and
-  `ms/step`. Expect exit 0 and the baseline numbers above on an unchanged kernel.
+  prints the tree it measured, then `registers`, `spills`, `smem`, `sass` and `ms/step`,
+  then `cost`'s lines (`cost`, `traffic`, `bound`, `predicted`, `residual`, and `ok` or
+  `FAIL`). Expect exit 0 and the baseline numbers above on an unchanged kernel.
 - **Repeat.** Run the gate in a second fresh run (`launch`, `engine`, `gate`). The first
   five lines are identical; only `ms/step` moves.
-- **Proof.** `gate.txt` (the printed lines), `gate.ptxas.log`, `gate.sm_89.sass` and
-  `gate.run{1,2,3}.stdout` in the run's evidence directory.
+- **Proof.** `gate.txt` (the printed lines), `gate.ptxas.log`, `gate.sm_89.sass`,
+  `gate.cost.txt` and `gate.run{1,2,3}.stdout` in the run's evidence directory.
 
 ## Gotchas
 

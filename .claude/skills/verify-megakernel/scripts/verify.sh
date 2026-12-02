@@ -152,7 +152,7 @@ gate) # gate: the megakernel's size on sm_89 and its speed, for the engine that 
     Q=$REPO/tests/data/models/Qwen_Qwen3-0.6B-bf16/planets # the gate is the Qwen model's
     obj=$eb/CMakeFiles/forward_pass.dir/src/megakernel/megakernel.cu.o
     [[ -f $obj ]] || { echo "FAIL no $obj: run engine with the Qwen model first"; exit 1; }
-    cmake --build "$eb" -j --target forward >"$EVIDENCE/gate.build.log" 2>&1
+    cmake --build "$eb" -j --target forward cost >"$EVIDENCE/gate.build.log" 2>&1
     rm -rf "$g" && mkdir -p "$g"
     sass() { "$cuda/cuobjdump" -sass "$@" | awk '/Function :/ { k = /megakernel/ } k && /^ +\/\*[0-9a-f]{4,}\*\/ +[^ \/].*;/'; }
     # ptxas reruns on the PTX the build embedded; equal SASS below proves it is the build's compile.
@@ -174,15 +174,21 @@ gate) # gate: the megakernel's size on sm_89 and its speed, for the engine that 
         ms+=("$(sed -n 's/^decode: .*, \([0-9.]*\) ms per step.*/\1/p' "$out")")
     done
     read -r lo mid hi < <(printf '%s\n' "${ms[@]}" | sort -n | paste -sd' ')
+    steps=$(grep -o '^decode: [0-9]* steps' "$EVIDENCE/gate.run1.stdout" | cut -d' ' -f2)
+    # The build's floor and prediction for the same positions; it fails past predicted + residual.
+    cost_ok=1
+    "$eb/cost" "$steps" "$mid" >"$EVIDENCE/gate.cost.txt" 2>&1 || cost_ok=0
     {
         echo "gate: megakernel, sm_89, $(tree_rev)"
         echo "registers  $regs"
         echo "spills     $stores bytes stored, $loads bytes loaded"
         echo "smem       $smem bytes static"
         echo "sass       $(wc -l <"$EVIDENCE/gate.sm_89.sass") instructions"
-        echo "ms/step    $mid median of 3 ($lo to $hi), --generate 128, $(grep -o '^decode: [0-9]* steps' "$EVIDENCE/gate.run1.stdout" | cut -d' ' -f2) steps, GPU $busy busy before"
+        echo "ms/step    $mid median of 3 ($lo to $hi), --generate 128, $steps steps, GPU $busy busy before"
+        cat "$EVIDENCE/gate.cost.txt"
     } >"$EVIDENCE/gate.txt"
     cat "$EVIDENCE/gate.txt"
+    [[ $cost_ok == 1 ]] || { echo "FAIL the step left the cost model's limit: $EVIDENCE/gate.cost.txt"; exit 1; }
     ;;
 cleanup)
     rm -rf "$SCRATCH"

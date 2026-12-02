@@ -147,6 +147,13 @@ blocks work (`active`). For Qwen3-0.6B the prototype predicts 2.137 ms (estimate
 measured. It cannot see latency-bound phases, load imbalance, register pressure or a
 compute-bound dequantization; the gate's registers, spills, SASS count and median can.
 
+**The engine's model** (feature 13, `src/megakernel/cost.hpp`) keeps only the measured terms:
+`T(S) = compulsory / R_dram + barriers(S) * beta`, with no L2 term and no partial-grid
+scaling, as neither price is measured. It reports the bytes every block reads again (an upper
+bound where a read is declared `All`) without pricing them. For Qwen3-0.6B at the gate's 141
+positions it gives a floor of 1.786 ms and a prediction of 2.066 ms against 2.263 ms measured;
+the gate's residual, 0.26 ms, holds the 0.197 ms gap and the gate's former 0.06 ms of noise.
+
 **The schedule is chosen with no measured constant.** Merging two adjacent valid phases removes
 one barrier. It adds no traffic **provided that the merge changes no op's partition and adds no
 repeated work**. Each op's traffic is a function of the op alone and the generator only merges, so
@@ -256,7 +263,7 @@ One branch, commit and pull request per feature, stacked in this order; 1 and 2 
 | 10 | Runs, block kinds from the file, the threads rule. `__noinline__` only with more than one kind | gate |
 | 11 | Q4_K, Q5_K, Q6_K, one pull request each; a Qwen3-0.6B Q4_K_M exercises mixed runs | per-format read rate measured |
 | 12 | **Done.** Architecture by header presence | configure tests |
-| 13 | Cost model and prices; the gate prints predicted next to measured; the barrier-per-op differential build | measured <= predicted + residual |
+| 13 | **Done in part.** Prices with their source on GPU types (`Rate`, `CostModel`; unmeasured on `Rtx5070` and `DetectedGpu`); traffic per op from the effects and the matrix handles (`fusion::traffic`); the floor, `predict` and merge dominance in `src/megakernel/cost.hpp`; the `cost` tool, which the gate runs. **Owed:** the gate's first run on the GPU; the barrier-per-op differential build, which compares a build with itself until phases split into ops; per-format read rates (feature 11) | measured <= predicted + residual |
 | 14 | qwen35: architecture header, delta-net ops, its own attention op, dynamic shared memory, state in the memory proof, reference pass, llama.cpp dump | the 9B file decodes |
 | 15 | Optional: cooperative launch | gate unchanged |
 

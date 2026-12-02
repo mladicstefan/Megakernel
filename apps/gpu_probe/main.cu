@@ -182,7 +182,8 @@ int main(int argc, char** argv) {
         // A card's total memory varies a little with the driver: only a claim of more is wrong.
         header += check(known->type, "device_memory", "<=", p.totalGlobalMem, "claims more than");
     } else {
-        header += "// Device 0 of the machine that configured this build.\nstruct DetectedGpu {\n";
+        // No price is asked of the driver: a configure runs no benchmark.
+        header += "// Device 0 of the machine that configured this build.\nstruct DetectedGpu : UnmeasuredPrices {\n";
         header += "    static constexpr const char*   name                      = \"" + driver_name + "\";\n";
         header += "    static constexpr unsigned      sms                       = " + std::to_string(p.multiProcessorCount) + ";\n";
         header += "    static constexpr unsigned      cuda_arch                 = " + std::to_string(arch) + ";\n";
@@ -192,7 +193,7 @@ int main(int argc, char** argv) {
         header += "    static constexpr unsigned      threads_per_sm            = " + std::to_string(threads_per_sm) + ";\n";
         header += "    static constexpr unsigned      max_blocks_per_sm         = " + std::to_string(max_blocks_per_sm) + ";\n";
         header += "    static constexpr unsigned      max_dynamic_shared_bytes  = " + std::to_string(optin) + ";\n";
-        header += "};\nstatic_assert(GpuSpec<DetectedGpu>);\n";
+        header += "};\nstatic_assert(GpuSpec<DetectedGpu> && CostModel<DetectedGpu>);\n";
     }
     header += "}\n";
     if (!write_if_changed(out, header)) {

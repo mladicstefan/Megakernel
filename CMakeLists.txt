@@ -231,6 +231,14 @@ if(MODEL_GGUF)
     add_executable(forward apps/forward/main.cpp)
     target_link_libraries(forward PRIVATE forward_pass gguf_header project_warnings)
     target_compile_definitions(forward PRIVATE MODEL_GGUF="${MODEL_GGUF}")
+
+    # The cost model's floor and prediction for this build, which the perf gate prints next to
+    # its measurement. Host code only: it links no CUDA and runs nothing on a GPU.
+    add_executable(cost apps/cost/main.cpp ${GEN_DIR}/model.hpp)
+    target_include_directories(cost PRIVATE ${GEN_DIR} ${CMAKE_SOURCE_DIR}/src)
+    target_compile_definitions(cost PRIVATE MK_GPU=${MK_GPU_TYPE} MK_N_CTX=${MK_N_CTX}
+      MK_ARCH_HEADER="arch/${MODEL_ARCH}.hpp")
+    target_link_libraries(cost PRIVATE project_warnings)
   else()
     message(STATUS "No forward pass for this architecture: only the engine is built")
   endif()
@@ -260,7 +268,7 @@ gtest_discover_tests(smoke_test)
 add_executable(host_test tests/weights/checksum_test.cpp tests/base/numeric_test.cpp
   tests/reference/compare_test.cpp tests/decode/positions_test.cpp
   tests/megakernel/schedule_test.cpp tests/megakernel/effects_test.cpp
-  tests/megakernel/phases_test.cpp
+  tests/megakernel/phases_test.cpp tests/megakernel/cost_test.cpp
   tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp
   tests/config/weight_format_test.cpp)
 target_include_directories(host_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

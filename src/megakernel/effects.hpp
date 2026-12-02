@@ -7,11 +7,11 @@
 
 // What an op touches, as types (its effects), the proofs that a cut of an op list into phases
 // is valid, and what a launch holds, derived from the same types: its barriers, its shared
-// memory, its state. A phase is what every block runs between two grid barriers. The generator
-// that proposes a cut is not trusted: the checker re-proves any cut, written or generated
-// (docs/FUSION.md, section 2, states the theorem). Each proof is a constexpr function that
-// returns a value a host test can inspect; Valid and DistinctIds assert them with one message
-// per violated fact. nvcc compiles this header: C++20 only. No device code calls a proof yet,
+// memory, its state, what it reads. A phase is what every block runs between two grid
+// barriers. The generator that proposes a cut is not trusted: the checker re-proves any cut,
+// written or generated (docs/FUSION.md, section 2, states the theorem). Each proof is a
+// constexpr function that returns a value a host test can inspect; Valid and DistinctIds
+// assert them with one message per violated fact. nvcc compiles this header: C++20 only. No device code calls a proof yet,
 // so none is MK_HOST_DEVICE.
 namespace mk::fusion {
 // Where a buffer lives. Grid: device memory every block sees, written and read within a step.
@@ -521,4 +521,99 @@ constexpr std::uint64_t state_bytes_per_position(Launch<Runs...>) {
     return (std::uint64_t{0} + ... +
             (Runs::count * position_bytes(BuffersOf<typename Runs::ops>{})));
 }
+
+// What ops read in a step at position pos (the positions already in the cache), on grid g.
+// weights and state are what any schedule of the ops must read from DRAM: the cut moves
+// neither. rereads is what blocks read again of what others read: a Grid buffer read with
+// partition All, every block reads whole. An upper bound where All over-approximates a read.
+struct Traffic {
+    std::uint64_t weights = 0; // the matrices, each streamed once
+    std::uint64_t state   = 0; // the State buffers read: pos positions of each
+    std::uint64_t rereads = 0;
+    constexpr std::uint64_t compulsory() const {
+        return weights + state;
+    }
+    constexpr Traffic& operator+=(const Traffic& t) {
+        weights += t.weights;
+        state += t.state;
+        rereads += t.rereads;
+        return *this;
+    }
+    constexpr bool operator==(const Traffic&) const = default;
+};
+constexpr Traffic operator*(std::uint64_t n, const Traffic& t) {
+    return {n * t.weights, n * t.state, n * t.rereads};
+}
+
+// The bytes of matrices Ms, as an op states what it streams: types with rows and row_bytes,
+// as config/weight_format.hpp's Matrix handles.
+template <class... Ms>
+inline constexpr std::uint64_t matrix_bytes = (std::uint64_t{0} + ... + (Ms::rows * Ms::row_bytes));
+// An op states the bytes of its matrices with weight_bytes(); one that states none streams none.
+template <class O>
+constexpr std::uint64_t weight_bytes() {
+    if constexpr (requires { O::weight_bytes(); }) {
+        return O::weight_bytes();
+    } else {
+        return 0;
+    }
+}
+
+// What every block reads of access A's buffer again. A Grid buffer read whole by every block
+// states its bytes for a grid, as a Block buffer does.
+template <class A>
+constexpr std::uint64_t reread_bytes(const GridShape& g) {
+    using B = typename A::buffer;
+    if constexpr (B::scope == Scope::Grid && reads(A::value.mode) && A::value.part.over == Over::All) {
+        return std::uint64_t{g.blocks} * B::bytes(g);
+    } else {
+        return 0;
+    }
+}
+template <class O, class... As>
+constexpr Traffic op_traffic(Effects<As...>, const GridShape& g, std::uint64_t pos) {
+    Traffic t{weight_bytes<O>(), 0, (std::uint64_t{0} + ... + reread_bytes<As>(g))};
+    const Access        acc[]     = {As::value..., Access{}};
+    const std::uint64_t per_pos[] = {position_bytes_of<typename As::buffer>()..., 0};
+    for (unsigned i = 0; i < sizeof...(As); ++i) {
+        // A State buffer an op reads twice (a read and an update in place) is read once.
+        bool again = false;
+        for (unsigned j = 0; j < i; ++j) {
+            again = again || (acc[j].id == acc[i].id && reads(acc[j].mode));
+        }
+        if (acc[i].scope == Scope::State && reads(acc[i].mode) && !again) {
+            t.state += pos * per_pos[i];
+        }
+    }
+    return t;
+}
+template <class S>
+struct OpsTraffic;
+template <template <class...> class L, class... Items>
+struct OpsTraffic<L<Items...>> {
+    static constexpr Traffic at(const GridShape& g, std::uint64_t pos) {
+        Traffic t{};
+        ((t += op_traffic<Items>(typename Items::effects{}, g, pos)), ...);
+        return t;
+    }
+};
+// What a launch reads in a step at position pos on grid g: each run's ops, once per repetition.
+template <class... Runs>
+constexpr Traffic traffic(Launch<Runs...>, const GridShape& g, std::uint64_t pos) {
+    Traffic t{};
+    ((t += std::uint64_t{Runs::count} * OpsTraffic<typename Runs::ops>::at(g, pos)), ...);
+    return t;
+}
+
+// A launch's work: its runs with the barriers taken out. Two launches with the same work run
+// the same ops in the same order with the same partitions, so they differ only in their cut:
+// a merge of phases that changes a partition or repeats an op changes the work.
+template <class L>
+struct WorkT;
+template <class... Runs>
+struct WorkT<Launch<Runs...>> {
+    using type = Launch<Run<Runs::count, typename Flat<typename Runs::ops>::ops>...>;
+};
+template <class L>
+using Work = typename WorkT<L>::type;
 } // namespace mk::fusion

@@ -1,7 +1,10 @@
+#include "config/format_bf16.hpp"
+#include "megakernel/cost.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
 
 #include <cstdint>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -14,7 +17,7 @@ using mk::fusion::Hazard;
 struct Layer {
     mk::Tensor q;
 };
-// A qwen3 model's numbers. The declarations read no tensor.
+// A qwen3 model's numbers, and its matrices in BF16. The declarations read no tensor.
 template <std::uint32_t Layers, std::uint32_t Embd, std::uint32_t Ff, std::uint32_t Heads>
 struct Qwen3Shape {
     static constexpr std::uint32_t n_layer = Layers, n_embd = Embd, n_ff = Ff, n_head = Heads,
@@ -23,6 +26,14 @@ struct Qwen3Shape {
     static constexpr float      norm_eps = 1e-6f, rope_base = 1e6f;
     static constexpr mk::Tensor token_embd{}, output_norm{}, output{};
     static constexpr Layer      layers[Layers]{};
+    using Output = mk::Matrix<mk::BF16, n_vocab, Embd>;
+    using Q      =mk::Matrix<mk::BF16, Heads * head_dim, Embd>;
+    using K      = mk::Matrix<mk::BF16, n_head_kv * head_dim, Embd>;
+    using V      = K;
+    using O      = mk::Matrix<mk::BF16, Embd, Heads * head_dim>;
+    using Gate   = mk::Matrix<mk::BF16, Ff, Embd>;
+    using Up     = Gate;
+    using Down   = mk::Matrix<mk::BF16, Embd, Ff>;
 };
 using Gpu    = mk::Rtx4070TiSuper;
 using Qwen06 = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16>, Gpu>;
@@ -158,5 +169,60 @@ TEST(Phases, TwoPhasesMayWriteOneBufferInTurn) {
     using Twice = PhaseList<QkvPhase, QkvPhase, AttentionPartPhase, AttentionMergePhase,
                             OutputPhase, FfnPhase, DownPhase>;
     EXPECT_EQ(violation<Twice>().kind, Hazard::None);
+}
+
+// The cost model on Qwen3-0.6B's step, on the build's grid of 132 blocks, at position 70: the
+// mean of the perf gate's 141 positions.
+constexpr std::uint64_t kGatePos = 70;
+
+TEST(Cost, QwenStreamsEveryMatrixOnceAndItsCacheToThePosition) {
+    const mk::fusion::Traffic t =
+        mk::fusion::traffic(mk::StepOps<Qwen06>{}, mk::shape_of<Qwen06>, kGatePos);
+    // Each layer's Q, K, V, O, gate, up and down in BF16, then the output matrix: ROADMAP.md's
+    // 881 MB and 311 MB.
+    const std::uint64_t layer = 2 * (2048 * 1024 + 2 * 1024 * 1024 + 1024 * 2048 + 3 * 3072 * 1024);
+    EXPECT_EQ(t.weights, 28 * layer + 2 * 151936u * 1024);
+    EXPECT_EQ(t.weights, 1191968768u);
+    EXPECT_EQ(t.state, kGatePos * 114688);
+    // Every block reads the stream, Q, K, V, kqv_out, ffn_inp and the SwiGLU of each layer
+    // whole, then l_out: floats, on 132 blocks.
+    EXPECT_EQ(t.rereads, 132u * 4 * (28 * (1024 + 2048 + 1024 + 1024 + 2048 + 1024 + 3072) + 1024));
+}
+
+TEST(Cost, QwenOnThe4070TiSuperIsPredictedAboveItsFloor) {
+    const auto step  = mk::StepOps<Qwen06>{};
+    const double bytes = 1191968768.0 + kGatePos * 114688;
+    const mk::Time bound = mk::lower_bound<Gpu>(step, mk::shape_of<Qwen06>, kGatePos);
+    const mk::Time pred  = mk::predict<Gpu>(step, mk::shape_of<Qwen06>, kGatePos);
+    EXPECT_DOUBLE_EQ(bound.seconds, bytes / 672e9);
+    EXPECT_EQ(bound.basis, mk::Source::Specification);
+    // 170 barriers at their bound make up the 0.14 ms they were measured at.
+    EXPECT_DOUBLE_EQ(pred.seconds, bytes / 623e9 + 0.14e-3);
+    EXPECT_EQ(pred.basis, mk::Source::Measured);
+    EXPECT_NEAR(bound.seconds, 1.786e-3, 1e-6);
+    EXPECT_NEAR(pred.seconds, 2.066e-3, 1e-6);
+    // The gate's limit, against the 2.263 ms it measured.
+    EXPECT_NEAR(pred.seconds + Gpu::gate_residual.value, 2.326e-3, 1e-6);
+}
+
+// The layer with a second barrier after it: the same ops, cut once more.
+template <class C>
+using StepWithExtraBarrier = mk::fusion::Launch<
+    mk::fusion::Run<1, std::tuple<mk::PhaseOp<mk::EmbedPhase, C>, mk::fusion::Barrier>>,
+    mk::fusion::Run<C::Model::n_layer,
+                    decltype(std::tuple_cat(mk::LayerOps<C>{}, std::tuple<mk::fusion::Barrier>{}))>,
+    mk::fusion::Run<1, std::tuple<mk::PhaseOp<mk::LogitsPhase, C>, mk::fusion::Barrier,
+                                  mk::PhaseOp<mk::PickPhase, C>>>>;
+
+TEST(Dominance, NoCutOfQwensOpsIsFasterThanTheGenerators) {
+    // min_phases proves the layer's cut has the fewest phases of its op order, so the step's
+    // barriers are the fewest: two, and the layer's for each layer.
+    using Ops = mk::LayerOps<Qwen06>;
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06>{}),
+              2 + Qwen06::Model::n_layer * mk::fusion::min_phases<Ops>());
+    // And another cut of the same ops reads the same bytes: dominance makes it no faster.
+    using Extra = StepWithExtraBarrier<Qwen06>;
+    EXPECT_TRUE((mk::no_slower<mk::StepOps<Qwen06>, Extra>(mk::shape_of<Qwen06>, kGatePos)));
+    EXPECT_FALSE((mk::no_slower<Extra, mk::StepOps<Qwen06>>(mk::shape_of<Qwen06>, kGatePos)));
 }
 } // namespace
