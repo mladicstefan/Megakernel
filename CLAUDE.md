@@ -37,8 +37,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `FormatOf<DType>`, and `Matrix`, a tensor handle whose type is its format and shape),
   `format_bf16.hpp` (`BF16` and its row kernel), `format_q8_0.hpp` (`Q8_0` and its row
   kernel), `format_q4_k.hpp` (`Q4_K` and its row kernel), `format_q5_k.hpp` (`Q5_K`, which
-  shares Q4_K's scales), `formats.hpp` (every format, which architecture headers include;
-  another format is another such header and its line there),
+  shares Q4_K's scales), `format_q6_k.hpp` (`Q6_K`), `formats.hpp` (every format, which
+  architecture headers include; another format is another such header and its line there),
   `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
   size, the full-warp mask, the static shared memory limit).
