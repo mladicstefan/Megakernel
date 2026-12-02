@@ -73,7 +73,11 @@ __global__ void matvec_kernel(Mat m, const std::byte* base, const float* x, floa
     float             sum = 0;
     for (unsigned c = 0; c < Mat::cols; ++c) {
         // llama.cpp's CPU backend rounds the vector to BF16 before a BF16 dot product.
-        const float xc = C::llama_cpu_rounding ? round_to_bf16(x[c]) : x[c];
+        // shortcut: for Q8_0 it quantizes the vector to Q8_0 blocks, not reproduced; add it
+        // with a Q8_0 model's llama.cpp fixture.
+        const float xc = C::llama_cpu_rounding && Mat::Format::dtype == DType::BF16
+                             ? round_to_bf16(x[c])
+                             : x[c];
         sum += Mat::Format::weight(row, c) * xc;
     }
     y[r] = sum;

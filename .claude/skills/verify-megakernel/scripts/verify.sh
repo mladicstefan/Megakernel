@@ -2,7 +2,7 @@
 # Drives gguf2hpp and the engine build the way a user does, and keeps the evidence.
 # Every call needs RUN_ID set, because each shell call starts fresh:
 #   RUN_ID=<id> verify.sh <command> [args]
-# Commands: launch | doctor | gen | compile | craft | engine | run-engine | cleanup (see SKILL.md).
+# Commands: launch | doctor | gen | compile | craft | dequant | engine | run-engine | cleanup (see SKILL.md).
 set -euo pipefail
 
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
@@ -105,6 +105,24 @@ compile) # compile <header.hpp> <name> [check.cpp]: does the header build, as C+
 craft) # craft <kind> <name> [args]: write a hostile or edge-case GGUF into scratch, print its path
     mkdir -p "$SCRATCH/craft"
     "$PY" -I "$HERE/craft_gguf.py" "$1" "$SCRATCH/craft/$2.gguf" "${@:3}"
+    ;;
+dequant) # dequant <in.gguf> <tensor>...: each tensor's weights through its format, against gguf-py
+    gguf=$(realpath "$1")
+    shift
+    d=$SCRATCH/dequant
+    mkdir -p "$d"
+    "$PY" -I "$HERE/dequant_gguf.py" "$gguf" "$d" "$@" >"$d/tensors.txt"
+    : >"$EVIDENCE/dequant.txt"
+    ok=1
+    while read -r name dtype cols _; do
+        probe=$d/probe-$dtype # one probe per dtype: the format is a compile-time choice
+        [[ -x $probe ]] || g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -I"$REPO/src" -DDTYPE="$dtype" \
+            "$HERE/dequant_probe.cpp" -o "$probe" >>"$EVIDENCE/dequant.gcc.log" 2>&1 ||
+            { echo "FAIL $name: no probe for dtype $dtype (log: $EVIDENCE/dequant.gcc.log)"; ok=0; continue; }
+        "$probe" "$d/$name.raw" "$d/$name.f32" "$cols" >>"$EVIDENCE/dequant.txt" || ok=0
+    done <"$d/tensors.txt"
+    cat "$EVIDENCE/dequant.txt"
+    [[ $ok == 1 ]]
     ;;
 engine) # engine <in.gguf>: configure the engine for a model, build it, run it
     gguf=$(realpath "$1")

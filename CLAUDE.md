@@ -18,7 +18,7 @@ Components live in directories under `src/`, executables under `apps/`, and test
 `src/`. `src/` is the one include root: write every project include relative to it
 (`#include "weights/weights.hpp"`). One top-level `CMakeLists.txt` builds everything.
 
-- `src/base/`: `host_device.hpp`, `numeric.hpp` (BF16), `cuda_try.hpp` (`MK_TRY`).
+- `src/base/`: `host_device.hpp`, `numeric.hpp` (BF16 and IEEE half), `cuda_try.hpp` (`MK_TRY`).
 - `src/gguf/`: `reader.{hpp,cpp}` (Cursor, MappedFile, `parse()`), `emitter.{hpp,cpp}`
   (`emit()`).
 - `src/model/`: `model_types.hpp` (the types generated headers use).
@@ -31,7 +31,9 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `gpu.hpp` (`BuildGpu`, the one this build is for), `kv_format.hpp` (KV cache formats as types),
   `weight_format.hpp` (weight formats as types: the `WeightFormat` concept, the registry
   `FormatOf<DType>`, and `Matrix`, a tensor handle whose type is its format and shape),
-  `format_bf16.hpp` (`BF16` and its row kernel; another format is another such header),
+  `format_bf16.hpp` (`BF16` and its row kernel), `format_q8_0.hpp` (`Q8_0` and its row
+  kernel), `formats.hpp` (every format, which architecture headers include; another format
+  is another such header and its line there),
   `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
   size, the full-warp mask, the static shared memory limit).

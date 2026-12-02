@@ -1,4 +1,4 @@
-#include "config/format_bf16.hpp"
+#include "config/formats.hpp"
 #include "config/weight_format.hpp"
 
 #include <gtest/gtest.h>
@@ -8,24 +8,6 @@
 
 namespace mk {
 namespace {
-// A format whose block holds 32 weights in 34 bytes, GGUF's Q8_0 layout, with no arithmetic:
-// enough to feed the handle's proofs a block that is not one weight.
-struct Blocks32 {
-    struct Block {
-        std::uint16_t scale;
-        std::int8_t   weights[32];
-    };
-    static constexpr DType    dtype         = DType::Q8_0;
-    static constexpr unsigned block_weights = 32;
-    static constexpr unsigned step          = 32;
-    static constexpr unsigned alignment     = 2;
-    template <unsigned Cols>
-    static float dot(const Block* row, const float* xs);
-    static float weight(const Block* row, unsigned i);
-};
-static_assert(sizeof(Blocks32::Block) == 34);
-static_assert(WeightFormat<Blocks32>);
-
 // A type that leaves the block out is not a format.
 struct NoBlock {
     static constexpr DType    dtype         = DType::BF16;
@@ -35,12 +17,14 @@ struct NoBlock {
 };
 static_assert(!WeightFormat<NoBlock>);
 
-// The registry: BF16 is registered by its header, Q8_0 by nobody here.
+// The registry: BF16 and Q8_0 are registered by their headers, Q4_K by nobody.
 static_assert(HasFormat<DType::BF16>);
 static_assert(std::is_same_v<FormatOf<DType::BF16>, BF16>);
-static_assert(!HasFormat<DType::Q8_0>);
-static_assert(std::is_same_v<FormatOf<DType::Q8_0>, NoFormat<DType::Q8_0>>);
-static_assert(!WeightFormat<FormatOf<DType::Q8_0>>);
+static_assert(HasFormat<DType::Q8_0>);
+static_assert(std::is_same_v<FormatOf<DType::Q8_0>, Q8_0>);
+static_assert(!HasFormat<DType::Q4_K>);
+static_assert(std::is_same_v<FormatOf<DType::Q4_K>, NoFormat<DType::Q4_K>>);
+static_assert(!WeightFormat<FormatOf<DType::Q4_K>>);
 
 constexpr Tensor tensor(DType dtype, std::uint64_t cols, std::uint64_t rows, std::uint64_t bytes) {
     return {"t", 2, {cols, rows, 1, 1}, dtype, 64, bytes};
@@ -74,14 +58,24 @@ TEST(Matrix, RefusesAByteCountThatIsNotItsRows) {
 }
 
 TEST(Matrix, ARowIsWholeBlocksOfItsFormat) {
-    using Whole = Matrix<Blocks32, 2, 64>; // 2 blocks a row
+    using Whole = Matrix<Q8_0, 2, 64>; // 2 blocks a row
     EXPECT_TRUE(Whole::whole_blocks());
     EXPECT_EQ(Whole::row_blocks, 2u);
     EXPECT_EQ(Whole::row_bytes, 68u);
     EXPECT_TRUE(Whole::holds(tensor(DType::Q8_0, 64, 2, 136)));
-    using Partial = Matrix<Blocks32, 2, 48>; // a block and a half
+    using Partial = Matrix<Q8_0, 2, 48>; // a block and a half
     EXPECT_FALSE(Partial::whole_blocks());
     EXPECT_FALSE(Partial::holds(tensor(DType::Q8_0, 48, 2, 68)));
+}
+
+// Qwen3-0.6B's ffn_down.weight in Q8_0: 1,024 rows of 3,072 weights, 96 blocks of 34 bytes.
+TEST(Matrix, AQ8_0MatrixIsRowsOf34ByteBlocks) {
+    using Down = Matrix<Q8_0, 1024, 3072>;
+    EXPECT_EQ(Down::row_blocks, 96u);
+    EXPECT_EQ(Down::row_bytes, 3264u);
+    EXPECT_TRUE(Down::holds(tensor(DType::Q8_0, 3072, 1024, 3342336)));
+    EXPECT_FALSE(Down::holds(tensor(DType::Q8_0, 3072, 1024, 3342335)));
+    EXPECT_FALSE(Down::holds(tensor(DType::BF16, 3072, 1024, 3342336)));
 }
 
 TEST(Matrix, RowsStartOnTheFormatsAlignment) {
@@ -89,6 +83,42 @@ TEST(Matrix, RowsStartOnTheFormatsAlignment) {
     EXPECT_FALSE(rows_aligned<Bf16Matrix>(8));  // the file aligns tensors more coarsely
     using Narrow = Matrix<BF16, 3, 4>;          // rows 8 bytes apart
     EXPECT_FALSE(rows_aligned<Narrow>(32));
+    // Q8_0 reads its 2-byte scale as a half, so a row of one 34-byte block is aligned, and a
+    // file that aligns tensors on single bytes is not.
+    using OneBlock = Matrix<Q8_0, 3, 32>;
+    EXPECT_TRUE(rows_aligned<OneBlock>(32));
+    EXPECT_TRUE(rows_aligned<OneBlock>(2));
+    EXPECT_FALSE(rows_aligned<OneBlock>(1));
+}
+
+TEST(Bf16Format, AWeightIsItsOwnBlock) {
+    const std::uint16_t row[] = {0x3f80, 0xc040};
+    EXPECT_EQ(BF16::weight(row, 0), 1.0f);
+    EXPECT_EQ(BF16::weight(row, 1), -3.0f);
+}
+
+// Two blocks: a scale that is not a power of two (0x2e66, the half nearest 0.1, which is
+// 1638 * 2^-14) over bytes of both signs, then a negative scale. Each weight is the scale
+// times its byte, as ggml's dequantize_row_q8_0 computes it.
+TEST(Q8_0Format, AWeightIsItsBlocksScaleTimesItsByte) {
+    Q8_0::Block row[2]{};
+    row[0].scale  = 0x2e66;
+    row[0].qs[0]  = 127;
+    row[0].qs[1]  = -128;
+    row[0].qs[2]  = 1;
+    row[0].qs[3]  = -1;
+    row[0].qs[31] = -77;
+    row[1].scale  = 0xc100; // -2.5
+    row[1].qs[0]  = 5;
+    row[1].qs[1]  = -3;
+    EXPECT_EQ(Q8_0::weight(row, 0), 12.6968994140625f); // 1638 * 127 * 2^-14
+    EXPECT_EQ(Q8_0::weight(row, 1), -12.796875f);       // 1638 * -128 * 2^-14
+    EXPECT_EQ(Q8_0::weight(row, 2), 0.0999755859375f);
+    EXPECT_EQ(Q8_0::weight(row, 3), -0.0999755859375f);
+    EXPECT_EQ(Q8_0::weight(row, 4), 0.0f);
+    EXPECT_EQ(Q8_0::weight(row, 31), -7.6981201171875f); // the last weight of a block
+    EXPECT_EQ(Q8_0::weight(row, 32), -12.5f);            // the first of the next
+    EXPECT_EQ(Q8_0::weight(row, 33), 7.5f);
 }
 
 // A layer table of one kind of matrix, as model.hpp's.

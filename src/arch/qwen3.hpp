@@ -1,5 +1,5 @@
 #pragma once
-#include "config/format_bf16.hpp"
+#include "config/formats.hpp"
 #include "config/model_spec.hpp"
 #include "model.hpp"
 

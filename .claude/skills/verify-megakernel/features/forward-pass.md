@@ -32,6 +32,8 @@ exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
   wrong model file, and more positions than the build's KV cache holds each print one line
   that names the problem, and exit 1.
 - `fwd-memcheck`: `compute-sanitizer --tool memcheck` on `forward` reports 0 errors.
+- `fwd-formats`: each format reads a real file's weights as gguf-py dequantizes them, bit
+  for bit, and a Q8_0 Qwen3-0.6B builds `forward` with no source edit.
 
 ## How to get to it (user POV)
 
@@ -106,7 +108,18 @@ Preconditions:
   $S2/toy-copy.gguf`. Expect `No forward pass for this architecture` in
   `engine.configure.log`, and `cmake --build $S2/engine-build --target forward` to fail
   with `No rule to make target`.
-- **Proof.** The `.stdout` files, `forward.build.log`, `errors.log` and `memcheck.log`.
+- **Formats.** Needs no GPU. Run `RUN_ID=<id> $V dequant models/Qwen3-0.6B-Q8_0.gguf
+  token_embd.weight blk.0.attn_q.weight blk.13.ffn_gate.weight blk.27.ffn_down.weight`.
+  It compiles `scripts/dequant_probe.cpp` once per dtype and reads each tensor's rows (the
+  first and last 2,048 of a larger one) through its format's `weight()`. Expect one line
+  per tensor ending `0 differ`, and exit 0. Evidence: `dequant.txt`.
+- **A Q8_0 model.** In a run of its own, `RUN_ID=<id3> $V engine
+  models/Qwen3-0.6B-Q8_0.gguf`, then build `forward` and `megakernel_test` in
+  `$S3/engine-build` as above. Expect `No test fixtures name header hash 0x9ad7d8fbb057aacf`
+  in `engine.configure.log`, no warning in the build, and with a GPU `ctest --test-dir
+  $S3/engine-build -R '^(megakernel|engine)\.|Watchdog|WeightsTest|VerifiedDevice'` passing.
+- **Proof.** The `.stdout` files, `forward.build.log`, `errors.log`, `memcheck.log` and
+  `dequant.txt`.
 
 ## Gotchas
 
@@ -130,12 +143,14 @@ Preconditions:
   cannot build the wrong pass: `qwen3.hpp` has a `static_assert` on the architecture.
 - The ctest entries are added only when the dump exists at configure time. After creating
   the dump, rerun `cmake`.
-- A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`; BF16 is
-  the one format). A model with a matrix in another dtype, or whose norm weights are not
-  F32, fails a `static_assert`, and every message names its tensor. A Q8_0 file stops at `no
-  weight format is registered for this GGUF dtype` (the dtype is in the instantiation the
-  compiler prints), followed by `token_embd.weight: no weight format is registered for its
-  dtype`.
+- A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`). BF16
+  and Q8_0 are the formats, listed in `src/config/formats.hpp`. A model with a matrix in
+  another dtype, or whose norm weights are not F32, fails a `static_assert`, and every
+  message names its tensor. A matrix in another dtype stops at `no weight format is
+  registered for this GGUF dtype` (the dtype is in the instantiation the compiler prints),
+  followed by `<tensor>: no weight format is registered for its dtype`.
+- `--per-op` reproduces llama.cpp's CPU rounding for BF16 matrices only. For a Q8_0 matrix
+  llama.cpp quantizes the vector to Q8_0 blocks first, which the pass does not do yet.
 - A file with tied output weights has no `output.weight`; `Qwen3::output` is then
   `token_embd.weight`, chosen at compile time. Measured on 2026-12-01: a copy of the BF16
   file without `output.weight` (the two held the same bytes) passes ctest and generates the
