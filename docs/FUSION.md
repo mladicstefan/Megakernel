@@ -202,7 +202,8 @@ and at that rate the step would take about 10.1 ms (estimate).
 
 - **The 9B file stops at three points before any kernel question.**
   1. `gguf2hpp` rejects the key `general.base_model.0.name` (`src/gguf/emitter.cpp:474`).
-  2. CMake's table maps only `qwen3` (`CMakeLists.txt:208`).
+  2. CMake's table maps only `qwen3` (`CMakeLists.txt:208`). Since feature 12 the table is
+     gone, and the stop is that `src/arch/qwen35.hpp` does not exist.
   3. The emitter's `layers()` requires every layer to have every field
      (`src/gguf/emitter.cpp:377-398`), and a hybrid file has two block kinds.
 
@@ -223,7 +224,8 @@ and at that rate the step would take about 10.1 ms (estimate).
   every op accepts, and a conflict is a compile error that names both ops. Today the value is
   attention's `n_head / n_head_kv * head_dim` (`src/config/config.hpp:63`).
 - **An architecture is one header.** CMake builds a decoder when `src/arch/${MODEL_ARCH}.hpp`
-  exists. What stays per architecture is its op graph, which a GGUF does not hold.
+  exists, for the type that header names `ArchModel`, and only after the name passes
+  `^[a-z0-9_]+$`. What stays per architecture is its op graph, which a GGUF does not hold.
 
 ## Where the proofs live
 
@@ -253,7 +255,7 @@ One branch, commit and pull request per feature, stacked in this order; 1 and 2 
 | 9 | Ops split only where a second user needs them (`MatVec<F>`, `NormLoad`); `Step` stays the context and gains the declared-buffer check; inline fold | gate |
 | 10 | Runs, block kinds from the file, the threads rule. `__noinline__` only with more than one kind | gate |
 | 11 | Q4_K, Q5_K, Q6_K, one pull request each; a Qwen3-0.6B Q4_K_M exercises mixed runs | per-format read rate measured |
-| 12 | Architecture by header presence | configure tests |
+| 12 | **Done.** Architecture by header presence | configure tests |
 | 13 | Cost model and prices; the gate prints predicted next to measured; the barrier-per-op differential build | measured <= predicted + residual |
 | 14 | qwen35: architecture header, delta-net ops, its own attention op, dynamic shared memory, state in the memory proof, reference pass, llama.cpp dump | the 9B file decodes |
 | 15 | Optional: cooperative launch | gate unchanged |

@@ -35,7 +35,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `checksum_kernel.hpp` (the weights' checksum
   kernel's launch as a type), `platform.hpp` (what holds on every Nvidia GPU: the warp
   size, the full-warp mask, the static shared memory limit).
-- `src/arch/`: one model type per architecture, every member read from `model.hpp`:
+- `src/arch/`: one header per architecture, named for its `general.architecture`, which
+  defines the model type, every member read from `model.hpp`, and names it `ArchModel`:
   `qwen3.hpp` (`Qwen3`).
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
@@ -89,10 +90,11 @@ cmake -S . -B build && cmake --build build -j && ctest --test-dir build
 - **Engine:** the target exists only when configured for a model:
   `-DMODEL_GGUF=$PWD/models/Qwen_Qwen3-0.6B-bf16.gguf`. Use a separate build directory
   for that. The configure reads the file's `general.architecture` with the project's
-  reader (`gguf_architecture`, compiled at the first configure) and looks it up in the
-  table in `CMakeLists.txt`. An architecture in the table gets its model type
-  (`-DMK_MODEL`), the decoders and `forward`; any other builds the engine that uploads and
-  checksums. Another model of a listed architecture is another `MODEL_GGUF` and no edit.
+  reader (`gguf_architecture`, compiled at the first configure). A name of `[a-z0-9_]`
+  whose header `src/arch/<name>.hpp` exists gets the decoders and `forward`, which include
+  that header (`-DMK_ARCH_HEADER`) and run its `ArchModel`; any other builds the engine
+  that uploads and checksums. Another model of an architecture with a header is another
+  `MODEL_GGUF` and no edit; another architecture is another header and no other edit.
 - **GPU:** the default, `-DMK_GPU=detect`, builds for the GPU in this machine. At every
   configure `gpu_probe` asks the CUDA runtime for device 0 (under `CUDA_VISIBLE_DEVICES`) and
   writes `build/generated/build_gpu.hpp`. A card that has a type in

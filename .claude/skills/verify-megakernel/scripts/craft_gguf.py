@@ -8,12 +8,13 @@ exactly these bytes. The expected bytes are spelled as char arrays, not as escap
 so the check does not reuse the emitter's escaping.
 
 qwen3 takes <embd> <ff> <heads> <kv_heads> <head_dim> <layers> <vocab> [align=<n>] [pad8]
-[ctx=<n>] [arch-last] [sparse] and writes a qwen3 model of that shape with random weights,
-for building the engine for it. align=<n> sets general.alignment, pad8 puts an 8-byte tensor
-before the others, ctx=<n> sets qwen3.context_length (default 40960), arch-last writes
-general.architecture after every other key, and sparse writes no tensor data: the file is
-extended to its size, reads as zeros, and is only for building. It also writes
-<out>.tokens.txt: 14 token IDs inside the vocabulary.
+[ctx=<n>] [arch-last] [arch=<name>] [sparse] and writes a qwen3 model of that shape with
+random weights, for building the engine for it. align=<n> sets general.alignment, pad8 puts
+an 8-byte tensor before the others, ctx=<n> sets qwen3.context_length (default 40960),
+arch-last writes general.architecture after every other key, arch=<name> names the
+architecture <name> instead of qwen3, there and in the other keys' prefix, and sparse writes
+no tensor data: the file is extended to its size, reads as zeros, and is only for building.
+It also writes <out>.tokens.txt: 14 token IDs inside the vocabulary.
 """
 
 import math
@@ -34,7 +35,7 @@ def char_array(name: str, s: str) -> str:
 
 
 # Adds the keys and tensors the engine reads for a qwen3 model, and returns a prompt.
-def qwen3(w: GGUFWriter, args: list[str]) -> str:
+def qwen3(w: GGUFWriter, arch: str, args: list[str]) -> str:
     embd, ff, heads, kv_heads, head_dim, layers, vocab = map(int, args[:7])
     options = args[7:]
     rng = np.random.default_rng(0)
@@ -45,18 +46,20 @@ def qwen3(w: GGUFWriter, args: list[str]) -> str:
             w.add_custom_alignment(int(o.removeprefix("align=")))
         elif o.startswith("ctx="):
             ctx = int(o.removeprefix("ctx="))
+        elif o.startswith("arch="):
+            pass  # read by main, which names the writer's architecture
         elif o not in ("pad8", "arch-last", "sparse"):
             sys.exit(f"unknown qwen3 option {o}")
-    w.add_uint32("qwen3.block_count", layers)
-    w.add_uint32("qwen3.context_length", ctx)
-    w.add_uint32("qwen3.embedding_length", embd)
-    w.add_uint32("qwen3.feed_forward_length", ff)
-    w.add_uint32("qwen3.attention.head_count", heads)
-    w.add_uint32("qwen3.attention.head_count_kv", kv_heads)
-    w.add_uint32("qwen3.attention.key_length", head_dim)
-    w.add_uint32("qwen3.attention.value_length", head_dim)
-    w.add_float32("qwen3.rope.freq_base", 1e6)
-    w.add_float32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_uint32(f"{arch}.block_count", layers)
+    w.add_uint32(f"{arch}.context_length", ctx)
+    w.add_uint32(f"{arch}.embedding_length", embd)
+    w.add_uint32(f"{arch}.feed_forward_length", ff)
+    w.add_uint32(f"{arch}.attention.head_count", heads)
+    w.add_uint32(f"{arch}.attention.head_count_kv", kv_heads)
+    w.add_uint32(f"{arch}.attention.key_length", head_dim)
+    w.add_uint32(f"{arch}.attention.value_length", head_dim)
+    w.add_float32(f"{arch}.rope.freq_base", 1e6)
+    w.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
     if "arch-last" in options:
         kv = w.kv_data[0]
         kv["general.architecture"] = kv.pop("general.architecture")
@@ -101,11 +104,12 @@ def qwen3(w: GGUFWriter, args: list[str]) -> str:
 
 def main() -> None:
     kind, out = sys.argv[1], Path(sys.argv[2])
-    w = GGUFWriter(out, "qwen3" if kind == "qwen3" else "evil")
+    arch = next((a.removeprefix("arch=") for a in sys.argv[3:] if a.startswith("arch=")), "qwen3")
+    w = GGUFWriter(out, arch if kind == "qwen3" else "evil")
     check = []
     tokens = ""
     if kind == "qwen3":
-        tokens = qwen3(w, sys.argv[3:])
+        tokens = qwen3(w, arch, sys.argv[3:])
     elif kind == "evil-strings":
         for i, s in enumerate(EVIL):
             w.add_tensor(s, np.zeros(1, dtype=np.float32))

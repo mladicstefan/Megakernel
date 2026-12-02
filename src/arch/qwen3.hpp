@@ -9,8 +9,8 @@
 
 // The qwen3 architecture: what the numbers in model.hpp mean for a qwen3 model. Every member
 // is read from the generated header, so another qwen3 model is another MODEL_GGUF and no
-// edit. CMake includes this header only when the GGUF's general.architecture is qwen3. nvcc
-// compiles this header: C++20 only.
+// edit. CMake includes this header only when the GGUF's general.architecture is qwen3, and
+// builds the decoders for the type it names ArchModel. nvcc compiles this header: C++20 only.
 namespace mk {
 static_assert(model::meta::general::architecture == "qwen3",
               "arch/qwen3.hpp describes a qwen3 model, and model.hpp is another architecture");
@@ -51,6 +51,8 @@ struct Qwen3 {
     using Down   = Matrix<FormatOf<layers[0].down.dtype>, n_embd, n_ff>;
 };
 static_assert(ModelSpec<Qwen3>);
+// The name config/build.hpp reads: the model type of the architecture this header is for.
+using ArchModel = Qwen3;
 
 static_assert(std::size(Qwen3::layers) == Qwen3::n_layer);
 static_assert(model::meta::qwen3::attention::value_length == Qwen3::head_dim);
