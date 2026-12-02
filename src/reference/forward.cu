@@ -258,11 +258,11 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
     const float* x = in->embd; // the residual stream
     // Each layer reads its matrices through its own kind, B.
     for_each_layer(typename M::Runs{}, [&]<class B>(std::type_identity<B>, std::size_t l) {
-        const auto&                L       = M::layers[l];
-        LayerTrace<M>* const       a       = &t->layers[l];
-        const LayerTrace<M>* const i       = &in->layers[l];
-        typename Kv::Bits* const   k_cache = d.k_cache.get() + l * kKvPerLayer<C>;
-        typename Kv::Bits* const   v_cache = d.v_cache.get() + l * kKvPerLayer<C>;
+        const auto&                         L       = M::layers[l];
+        typename M::LayerTrace* const       a       = &t->layers[l];
+        const typename M::LayerTrace* const i       = &in->layers[l];
+        typename Kv::Bits* const            k_cache = d.k_cache.get() + l * kKvPerLayer<C>;
+        typename Kv::Bits* const            v_cache = d.v_cache.get() + l * kKvPerLayer<C>;
 
         rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
         matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur);

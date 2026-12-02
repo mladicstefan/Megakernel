@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <span>
+#include <string_view>
 #include <tuple>
 
 // The qwen3 architecture: what the numbers in model.hpp mean for a qwen3 model. Every member
@@ -65,12 +67,69 @@ struct Qwen3 {
         using Up       = Matrix<FormatOf<D.up>, n_ff, n_embd>;
         using Down     = Matrix<FormatOf<D.down>, n_embd, n_ff>;
         using Matrices = std::tuple<Q, K, V, O, Gate, Up, Down>;
+
+        // Calls f(name, values) for every tensor of t, a layer's trace, in the order a step
+        // computes them. The names are a tools/reference dump's.
+        template <class T, class F>
+        static void for_each_tensor(T& t, F&& f) {
+            f(std::string_view{"attn_norm"}, std::span{t.attn_norm});
+            f(std::string_view{"Qcur"}, std::span{t.Qcur});
+            f(std::string_view{"Kcur"}, std::span{t.Kcur});
+            f(std::string_view{"Vcur"}, std::span{t.Vcur});
+            f(std::string_view{"Qcur_normed"}, std::span{t.Qcur_normed});
+            f(std::string_view{"Kcur_normed"}, std::span{t.Kcur_normed});
+            f(std::string_view{"Qcur_rope"}, std::span{t.Qcur_rope});
+            f(std::string_view{"Kcur_rope"}, std::span{t.Kcur_rope});
+            f(std::string_view{"kqv_out"}, std::span{t.kqv_out});
+            f(std::string_view{"attn_out"}, std::span{t.attn_out});
+            f(std::string_view{"ffn_inp"}, std::span{t.ffn_inp});
+            f(std::string_view{"ffn_norm"}, std::span{t.ffn_norm});
+            f(std::string_view{"ffn_gate"}, std::span{t.ffn_gate});
+            f(std::string_view{"ffn_up"}, std::span{t.ffn_up});
+            f(std::string_view{"ffn_swiglu"}, std::span{t.ffn_swiglu});
+            f(std::string_view{"ffn_out"}, std::span{t.ffn_out});
+            f(std::string_view{"l_out"}, std::span{t.l_out});
+        }
     };
     // Layer L's kind, from its own tensors' dtypes, and the layers as runs of one kind.
     template <std::size_t L>
     using BlockAt = Block<dtypes_of(model::layers[L])>;
     static constexpr auto run_table = run_lengths(model::layers, dtypes_of);
     using Runs                      = RunsOf<run_table, BlockAt>;
+
+    // Where a layer's tensors start, as the megakernel keeps them in its table of constants. Its
+    // matrices are its kind's handles around these offsets.
+    struct LayerOffsets {
+        std::uint64_t attn_norm, q, k, v, q_norm, k_norm, o, ffn_norm, gate, up, down;
+    };
+    static constexpr LayerOffsets offsets_of(const model::Layer& t) {
+        return {t.attn_norm.offset, t.q.offset,      t.k.offset, t.v.offset,
+                t.q_norm.offset,    t.k_norm.offset, t.o.offset, t.ffn_norm.offset,
+                t.gate.offset,      t.up.offset,     t.down.offset};
+    }
+
+    // Every intermediate of one layer of one step, which the reference pass keeps. The fields
+    // carry the names of the tensors that tools/reference dumps from llama.cpp, so the two can
+    // be compared name by name.
+    struct LayerTrace {
+        float attn_norm[n_embd];
+        float Qcur[n_head * head_dim];
+        float Kcur[n_head_kv * head_dim];
+        float Vcur[n_head_kv * head_dim];
+        float Qcur_normed[n_head * head_dim];
+        float Kcur_normed[n_head_kv * head_dim];
+        float Qcur_rope[n_head * head_dim];
+        float Kcur_rope[n_head_kv * head_dim];
+        float kqv_out[n_head * head_dim]; // attention, before the output projection
+        float attn_out[n_embd];
+        float ffn_inp[n_embd];
+        float ffn_norm[n_embd];
+        float ffn_gate[n_ff];
+        float ffn_up[n_ff];
+        float ffn_swiglu[n_ff];
+        float ffn_out[n_embd];
+        float l_out[n_embd];
+    };
 };
 static_assert(ModelSpec<Qwen3>);
 // The name config/build.hpp reads: the model type of the architecture this header is for.

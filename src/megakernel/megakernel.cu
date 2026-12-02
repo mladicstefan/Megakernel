@@ -35,27 +35,22 @@ template <MegakernelConfig C>
 constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
 
 // Where each tensor starts, as constants in the kernel. A matrix is its typed handle, so the
-// kernel reads its format and shape from the type. A layer's matrices are its kind's handle
-// types (Step's B) around these offsets, so one table of values serves every kind.
-struct LayerOffsets {
-    std::uint64_t attn_norm, q, k, v, q_norm, k_norm, o, ffn_norm, gate, up, down;
-};
+// kernel reads its format and shape from the type. A layer's are its architecture's
+// LayerOffsets, every tensor any kind of its layers has, and its matrices are its kind's handle
+// types (Step's B) around them, so one table of values serves every kind.
 template <MegakernelConfig C>
 struct Offsets {
-    LayerOffsets              layer[C::Model::n_layer];
-    typename C::Model::Embd   token_embd;
-    std::uint64_t             output_norm;
-    typename C::Model::Output output;
+    typename C::Model::LayerOffsets layer[C::Model::n_layer];
+    typename C::Model::Embd         token_embd;
+    std::uint64_t                   output_norm;
+    typename C::Model::Output       output;
 };
 template <MegakernelConfig C>
 constexpr Offsets<C> make_offsets() {
     using M = typename C::Model;
     Offsets<C> o{};
     for (std::size_t l = 0; l < M::n_layer; ++l) {
-        const auto& t = M::layers[l];
-        o.layer[l]    = {t.attn_norm.offset, t.q.offset,      t.k.offset, t.v.offset,
-                         t.q_norm.offset,    t.k_norm.offset, t.o.offset, t.ffn_norm.offset,
-                         t.gate.offset,      t.up.offset,     t.down.offset};
+        o.layer[l] = M::offsets_of(M::layers[l]);
     }
     o.token_embd  = {M::token_embd.offset};
     o.output_norm = M::output_norm.offset;
@@ -185,7 +180,7 @@ __device__ float rescale(float max, float to) {
 // dimensions. This step's own K and V come from shared memory, in the cache's precision.
 template <MegakernelConfig C>
 __device__ void attention_part(unsigned kv_head, unsigned member,
-                               const LayerTrace<typename C::Model>* in, const float* q_norm,
+                               const typename C::Model::LayerTrace* in, const float* q_norm,
                                const float* k_norm, typename C::Kv::Bits* k_cache,
                                typename C::Kv::Bits* v_cache, const float* rope, unsigned pos,
                                AttnPartial<C>* mine, float* scratch) {
@@ -329,7 +324,7 @@ __device__ void attention_part(unsigned kv_head, unsigned member,
 // parts is the first member's partial; member m's is n_head_kv further for each m.
 template <MegakernelConfig C>
 __device__ void attention_merge(unsigned kv_head, unsigned pos, const AttnPartial<C>* parts,
-                                LayerTrace<typename C::Model>* out) {
+                                typename C::Model::LayerTrace* out) {
     using M = typename C::Model;
     __shared__ float max[kGroup<C>][kMembers<C>];
     __shared__ float sum[kGroup<C>][kMembers<C>];
@@ -367,16 +362,16 @@ __device__ void attention_merge(unsigned kv_head, unsigned pos, const AttnPartia
 // What a phase of one layer of kind B works on.
 template <MegakernelConfig C, class B>
 struct Step {
-    const std::byte*                     base;
-    const LayerOffsets*                  w;   // where the layer's tensors start
-    const LayerTrace<typename C::Model>* in;  // what the phases read
-    LayerTrace<typename C::Model>*       out; // what they write: the same trace in a normal step
-    const float*                         x;   // the residual stream entering the layer
-    typename C::Kv::Bits*                k_cache; // the layer's cache
-    typename C::Kv::Bits*                v_cache;
-    const float*                         rope; // this position's row of the table
-    unsigned                             pos;
-    AttnPartial<C>*                      partials; // one per block
+    const std::byte*                       base;
+    const typename C::Model::LayerOffsets* w;   // where the layer's tensors start
+    const typename C::Model::LayerTrace*   in;  // what the phases read
+    typename C::Model::LayerTrace*         out; // what they write: the same trace in a normal step
+    const float*                           x;   // the residual stream entering the layer
+    typename C::Kv::Bits*                  k_cache; // the layer's cache
+    typename C::Kv::Bits*                  v_cache;
+    const float*                           rope; // this position's row of the table
+    unsigned                               pos;
+    AttnPartial<C>*                        partials; // one per block
     float* xs;      // shared memory: the vector of the phase's matrix products
     float* scratch; // shared memory: one value per warp
 };
