@@ -11,23 +11,27 @@
 
 // The megakernel's declarations for Qwen3-0.6B and Qwen3-4B on the RTX 4070 Ti SUPER: what a
 // step holds and waits for, derived from them, the grid it runs on, and the proofs on its layer
-// and on layers changed to break one; then for Qwen3-0.6B's shape in three kinds of layer.
+// and on layers changed to break one; then for Qwen3-0.6B's shape in three kinds of layer, and
+// with a second kind that names phases and matrices of its own.
 namespace {
 using mk::fusion::Hazard;
 
 struct Layer {
     mk::Tensor q;
 };
-// A kind of layer of a qwen3 model of these widths: its matrices in format F, down in FDown.
+// A kind of layer of a qwen3 model of these widths: its phases, and its matrices in format F,
+// down in FDown.
 template <std::uint32_t Embd, std::uint32_t Ff, std::uint32_t Heads, class F, class FDown = F>
 struct Kind {
-    using Q    = mk::Matrix<F, Heads * 128, Embd>;
-    using K    = mk::Matrix<F, 8 * 128, Embd>;
-    using V    = K;
-    using O    = mk::Matrix<F, Embd, Heads * 128>;
-    using Gate = mk::Matrix<F, Ff, Embd>;
-    using Up   = Gate;
-    using Down = mk::Matrix<FDown, Embd, Ff>;
+    using Phases   = mk::LayerPhases;
+    using Q        = mk::Matrix<F, Heads * 128, Embd>;
+    using K        = mk::Matrix<F, 8 * 128, Embd>;
+    using V        = K;
+    using O        = mk::Matrix<F, Embd, Heads * 128>;
+    using Gate     = mk::Matrix<F, Ff, Embd>;
+    using Up       = Gate;
+    using Down     = mk::Matrix<FDown, Embd, Ff>;
+    using Matrices = std::tuple<Q, K, V, O, Gate, Up, Down>;
 };
 // A qwen3 model's numbers and its matrices, by default every layer of one kind in BF16. The
 // declarations read no tensor.
@@ -47,6 +51,14 @@ using Gpu    = mk::Rtx4070TiSuper;
 using Qwen06 = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16>, Gpu>;
 using Qwen4B = mk::EngineConfig<Qwen3Shape<36, 2560, 9728, 32>, Gpu>;
 using Bf16   = Kind<1024, 3072, 16, mk::BF16>; // Qwen06's one kind
+// Qwen06 with its kind's layer running Ps instead.
+template <class Ps>
+struct Bf16Running : Bf16 {
+    using Phases = Ps;
+};
+template <class Ps>
+using Qwen06Running = mk::EngineConfig<
+    Qwen3Shape<28, 1024, 3072, 16, mk::LayerRuns<mk::LayerRun<Bf16Running<Ps>, 0, 28>>>, Gpu>;
 
 // The perf gate's numbers: ptxas gives the kernel 23,008 bytes of shared memory on the build's
 // grid of 256 threads a block, 2 blocks per SM, and a step waits at 170 barriers.
@@ -132,14 +144,14 @@ TEST(Barriers, OneAfterEachPhaseOfEachLayerAndTwoMore) {
     EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06>{}), 170u);
     EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen4B>{}), 2u + 6 * 36);
     // The embedding's and the logits'.
-    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06, mk::PhaseList<>>{}), 2u);
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06Running<mk::PhaseList<>>>{}), 2u);
 }
 
 // The first fact a step whose layer is Phases breaks, as Valid finds it. Op 0 is the
 // embedding, the layer's phases follow, then the logits and the pick.
 template <class Phases>
 constexpr mk::fusion::Violation violation() {
-    return mk::fusion::first_violation<mk::fusion::Once<mk::StepOps<Qwen06, Phases>>>();
+    return mk::fusion::first_violation<mk::fusion::Once<mk::StepOps<Qwen06Running<Phases>>>>();
 }
 using mk::AttentionMergePhase;
 using mk::AttentionPartPhase;
@@ -257,7 +269,7 @@ using MixedRuns = mk::LayerRuns<mk::LayerRun<Bf16, 0, 10>, mk::LayerRun<Q8, 10, 
                                 mk::LayerRun<Q8Down, 11, 5>, mk::LayerRun<Bf16, 16, 12>>;
 using Mixed06   = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16, MixedRuns>, Gpu>;
 static_assert(mk::holds_layers(MixedRuns{}, 28));
-static_assert(mk::every_kind_has_matrices<Mixed06::Model>(MixedRuns{}));
+static_assert(mk::every_kind_has_matrices(MixedRuns{}));
 
 TEST(Kinds, AStepRunsEachRunsKindForItsLayers) {
     using Step = mk::StepOps<Mixed06>;
@@ -316,5 +328,62 @@ TEST(Kinds, EachRunStreamsItsKindsMatrices) {
     constexpr std::uint64_t q8_down = 2 * (attn + ffn) + down / 32 * 34;
     EXPECT_EQ(t.weights, 22 * bf16 + q8 + 5 * q8_down + 2 * 151936u * 1024);
     EXPECT_EQ(t.state, kGatePos * 114688);
+}
+
+// A made-up second kind with phases and matrices of its own: the stream, copied by rows, through
+// a feed-forward network alone, its down in Q8_0. Qwen3-0.6B's shape, 20 layers of Bf16 then 8
+// of it.
+struct CopyPhase {
+    template <mk::MegakernelConfig C>
+    using effects =
+        mk::fusion::Effects<mk::fusion::Rd<mk::buf::Residual<C>, mk::fusion::Rows<C::Model::n_embd>>,
+                            mk::fusion::Wr<mk::buf::FfnInp<C>, mk::fusion::Rows<C::Model::n_embd>>>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = 0;
+};
+struct FfnOnly {
+    using Phases   = PhaseList<CopyPhase, FfnPhase, DownPhase>;
+    using Gate     = Bf16::Gate;
+    using Up       = Bf16::Up;
+    using Down     = mk::Matrix<mk::Q8_0, 1024, 3072>;
+    using Matrices = std::tuple<Gate, Up, Down>;
+};
+using TwoKindRuns = mk::LayerRuns<mk::LayerRun<Bf16, 0, 20>, mk::LayerRun<FfnOnly, 20, 8>>;
+using TwoKinds    = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16, TwoKindRuns>, Gpu>;
+static_assert(mk::every_kind_has_matrices(TwoKindRuns{}));
+// A kind's Matrices are handles: an int is not one, and a kind must name them.
+struct NotAMatrix : FfnOnly {
+    using Matrices = std::tuple<Gate, int>;
+};
+struct NoMatrices {
+    using Phases = PhaseList<CopyPhase>;
+};
+static_assert(!mk::BlockMatrices<NotAMatrix> && !mk::BlockMatrices<NoMatrices>);
+
+TEST(Kinds, ASecondKindRunsItsOwnPhasesProvenByTheSameProofs) {
+    using Once = mk::fusion::Once<mk::StepOps<TwoKinds>>;
+    // The embedding, Bf16's six phases, FfnOnly's three, the logits and the pick.
+    EXPECT_EQ(mk::fusion::ops_of<Once>, 1u + 6 + 3 + 2);
+    EXPECT_EQ(mk::fusion::first_violation<Once>().kind, Hazard::None);
+    EXPECT_TRUE(mk::fusion::DistinctIds<Once>::ok);
+    // The generator cuts each kind's layer where its Phases does, and no cut has fewer.
+    using Ffn = mk::LayerOps<TwoKinds, FfnOnly>;
+    EXPECT_TRUE(mk::fusion::greedy_cut<Ffn>() == mk::fusion::Flat<Ffn>::values.written);
+    EXPECT_EQ(mk::fusion::min_phases<Ffn>(), 3u);
+    using Attn = mk::LayerOps<TwoKinds, Bf16>;
+    EXPECT_EQ(mk::fusion::min_phases<Attn>(), 6u);
+    // Each layer waits at its kind's barriers.
+    EXPECT_EQ(mk::fusion::barriers(mk::StepOps<TwoKinds>{}), 2u + 20 * 6 + 8 * 3);
+    // Attention sets the threads, which the copy and the feed-forward network take.
+    EXPECT_EQ(mk::Grid<TwoKinds>::threads, 256u);
+}
+
+TEST(Kinds, ASecondKindStreamsItsOwnMatrices) {
+    const mk::fusion::Traffic t =
+        mk::fusion::traffic(mk::StepOps<TwoKinds>{}, mk::shape_of<TwoKinds>, kGatePos);
+    // Bf16's seven in BF16; gate and up in BF16 and down in Q8_0, 34 bytes for 32 weights.
+    constexpr std::uint64_t bf16 = 2 * (2 * 2048 * 1024 + 2 * 1024 * 1024 + 3 * 3072 * 1024);
+    constexpr std::uint64_t ffn  = 2 * 2 * 3072 * 1024 + 1024 * 3072 / 32 * 34;
+    EXPECT_EQ(t.weights, 20 * bf16 + 8 * ffn + 2 * 151936u * 1024);
 }
 } // namespace

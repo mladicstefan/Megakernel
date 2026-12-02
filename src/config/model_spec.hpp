@@ -6,6 +6,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -59,9 +60,10 @@ concept ModelSpec = ModelShape<M> && ModelAttention<M> && ModelTokens<M> && Mode
                     ModelTensors<M>;
 
 // A model's layers as runs: Count consecutive layers of one kind, the first of them First. A
-// kind of layer is a type that names the layer's matrices, each in the format its tensor has
-// there, so a file whose layers differ in formats has several. Code is written once per kind;
-// a layer's index and its offsets stay values.
+// kind of layer is a type that names the layer's phases (megakernel/phases.hpp) and its
+// matrices, each in the format its tensor has there, so a file whose layers differ in formats
+// or in phases has several. Code is written once per kind; a layer's index and its offsets stay
+// values.
 template <class Kind, std::uint32_t First, std::uint32_t Count>
 struct LayerRun {
     using kind                           = Kind;
@@ -134,23 +136,17 @@ MK_HOST_DEVICE void for_each_layer(LayerRuns<Rs...>, F&& f) {
     (for_each_layer_of<Rs>(f), ...);
 }
 
-// A kind of layer of model M: each matrix it multiplies by as a typed handle
-// (config/weight_format.hpp), the format its tensors' dtype selects and M's shape. A decoder
-// reads a matrix through these, so it is written for any format.
-template <class B, class M>
-concept BlockMatrices =
-    MatrixHandle<typename B::Q> && MatrixHandle<typename B::K> && MatrixHandle<typename B::V> &&
-    MatrixHandle<typename B::O> && MatrixHandle<typename B::Gate> &&
-    MatrixHandle<typename B::Up> && MatrixHandle<typename B::Down> &&
-    B::Q::rows == M::n_head * M::head_dim && B::Q::cols == M::n_embd &&
-    B::K::rows == M::n_head_kv * M::head_dim && B::K::cols == M::n_embd &&
-    B::V::rows == M::n_head_kv * M::head_dim && B::V::cols == M::n_embd &&
-    B::O::rows == M::n_embd && B::O::cols == M::n_head * M::head_dim &&
-    B::Gate::rows == M::n_ff && B::Gate::cols == M::n_embd && B::Up::rows == M::n_ff &&
-    B::Up::cols == M::n_embd && B::Down::rows == M::n_embd && B::Down::cols == M::n_ff;
-template <class M, class... Rs>
+// A kind of layer: Matrices, a std::tuple of every matrix it multiplies by as a typed handle
+// (config/weight_format.hpp), each in the format its tensors' dtype selects. A decoder reads a
+// matrix through these, so it is written for any format. Which matrices, and their shapes, are
+// the architecture's (src/arch/), which proves each layer's tensors are its kind's handles.
+template <MatrixHandle... Ms>
+void matrix_handles(std::type_identity<std::tuple<Ms...>>);
+template <class B>
+concept BlockMatrices = requires { matrix_handles(std::type_identity<typename B::Matrices>{}); };
+template <class... Rs>
 constexpr bool every_kind_has_matrices(LayerRuns<Rs...>) {
-    return (BlockMatrices<typename Rs::kind, M> && ...);
+    return (BlockMatrices<typename Rs::kind> && ...);
 }
 
 // The matrices of a model: the embedding and the output matrix as handles, and its layers as
@@ -160,6 +156,5 @@ concept ModelMatrices =
     ModelSpec<M> && MatrixHandle<typename M::Embd> && MatrixHandle<typename M::Output> &&
     M::Embd::rows == M::n_vocab && M::Embd::cols == M::n_embd &&
     M::Output::rows == M::n_vocab && M::Output::cols == M::n_embd &&
-    holds_layers(typename M::Runs{}, M::n_layer) &&
-    every_kind_has_matrices<M>(typename M::Runs{});
+    holds_layers(typename M::Runs{}, M::n_layer) && every_kind_has_matrices(typename M::Runs{});
 } // namespace mk

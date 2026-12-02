@@ -1,11 +1,13 @@
 #pragma once
 #include "config/formats.hpp"
 #include "config/model_spec.hpp"
+#include "megakernel/phases.hpp"
 #include "model.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <tuple>
 
 // The qwen3 architecture: what the numbers in model.hpp mean for a qwen3 model. Every member
 // is read from the generated header, so another qwen3 model is another MODEL_GGUF and no
@@ -49,17 +51,20 @@ struct Qwen3 {
     // A matrix as a typed handle: the format its tensor's dtype selects, and its shape.
     using Embd   = Matrix<FormatOf<token_embd.dtype>, n_vocab, n_embd>;
     using Output = Matrix<FormatOf<output.dtype>, n_vocab, n_embd>;
-    // A kind of layer: its seven matrices, each in the format of the dtype D gives it.
+    // A kind of layer: attention and a feed-forward network, and its seven matrices, each in the
+    // format of the dtype D gives it.
     template <Qwen3Dtypes D>
     struct Block {
         static constexpr Qwen3Dtypes dtypes = D;
-        using Q    = Matrix<FormatOf<D.q>, n_head * head_dim, n_embd>;
-        using K    = Matrix<FormatOf<D.k>, n_head_kv * head_dim, n_embd>;
-        using V    = Matrix<FormatOf<D.v>, n_head_kv * head_dim, n_embd>;
-        using O    = Matrix<FormatOf<D.o>, n_embd, n_head * head_dim>;
-        using Gate = Matrix<FormatOf<D.gate>, n_ff, n_embd>;
-        using Up   = Matrix<FormatOf<D.up>, n_ff, n_embd>;
-        using Down = Matrix<FormatOf<D.down>, n_embd, n_ff>;
+        using Phases   = LayerPhases;
+        using Q        = Matrix<FormatOf<D.q>, n_head * head_dim, n_embd>;
+        using K        = Matrix<FormatOf<D.k>, n_head_kv * head_dim, n_embd>;
+        using V        = Matrix<FormatOf<D.v>, n_head_kv * head_dim, n_embd>;
+        using O        = Matrix<FormatOf<D.o>, n_embd, n_head * head_dim>;
+        using Gate     = Matrix<FormatOf<D.gate>, n_ff, n_embd>;
+        using Up       = Matrix<FormatOf<D.up>, n_ff, n_embd>;
+        using Down     = Matrix<FormatOf<D.down>, n_embd, n_ff>;
+        using Matrices = std::tuple<Q, K, V, O, Gate, Up, Down>;
     };
     // Layer L's kind, from its own tensors' dtypes, and the layers as runs of one kind.
     template <std::size_t L>

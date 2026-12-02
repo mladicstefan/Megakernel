@@ -454,41 +454,37 @@ concept Phase = requires(const Step<C, B>& s) {
     { run(P{}, s) } -> std::same_as<void>;
 };
 
+// What a matrix of a kind of layer must satisfy, one fact per assertion; the instantiation names
+// the matrix by its format and shape. Its format reads whole steps of a row, and each row starts
+// on that format's alignment: a matrix starts on general.alignment and its rows are whole steps
+// apart.
+template <MatrixHandle Mat>
+struct MatrixProven {
+    static_assert(whole_steps(Mat::cols, Mat::Format::step),
+                  "a matrix of a kind of layer: its format's row-kernel step does not divide its "
+                  "width");
+    static_assert(rows_aligned<Mat>(model::alignment),
+                  "general.alignment or a row's bytes is not a multiple of the alignment a "
+                  "matrix's format reads its rows at");
+    static constexpr bool ok = true;
+};
+template <class... Ms>
+constexpr bool every_matrix_proven(std::type_identity<std::tuple<Ms...>>) {
+    return (MatrixProven<Ms>::ok && ...);
+}
+
 // What a kind of layer must satisfy, proven once for each kind of the build's model, one fact
-// per assertion. Of its layer, the generator finds LayerPhases' cut, and no shorter one exists.
-// Each matrix's format reads whole steps of a row, and each row starts on that format's
-// alignment: a matrix starts on general.alignment and its rows are whole steps apart.
+// per assertion. Of its layer, the generator finds the cut of the kind's Phases, and no shorter
+// one exists. Then each of its Matrices.
 template <MegakernelConfig C, class B>
 struct KindProven {
     using Ops = LayerOps<C, B>;
     static_assert(fusion::greedy_cut<Ops>() == fusion::Flat<Ops>::values.written,
-                  "the generator cuts LayerPhases' ops, in their order, into other phases than "
-                  "LayerPhases");
-    static_assert(fusion::min_phases<Ops>() == LayerPhases::count,
-                  "LayerPhases has more phases than its ops need");
-    static_assert(whole_steps(B::Q::cols, B::Q::Format::step),
-                  "attn_q.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(B::K::cols, B::K::Format::step),
-                  "attn_k.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(B::V::cols, B::V::Format::step),
-                  "attn_v.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(B::O::cols, B::O::Format::step),
-                  "attn_output.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(B::Gate::cols, B::Gate::Format::step),
-                  "ffn_gate.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(B::Up::cols, B::Up::Format::step),
-                  "ffn_up.weight: its format's row-kernel step does not divide its width");
-    static_assert(whole_steps(B::Down::cols, B::Down::Format::step),
-                  "ffn_down.weight: its format's row-kernel step does not divide its width");
-    static_assert(rows_aligned<typename B::Q>(model::alignment) &&
-                      rows_aligned<typename B::K>(model::alignment) &&
-                      rows_aligned<typename B::V>(model::alignment) &&
-                      rows_aligned<typename B::O>(model::alignment) &&
-                      rows_aligned<typename B::Gate>(model::alignment) &&
-                      rows_aligned<typename B::Up>(model::alignment) &&
-                      rows_aligned<typename B::Down>(model::alignment),
-                  "general.alignment or a row's bytes is not a multiple of the alignment a "
-                  "matrix's format reads its rows at");
+                  "the generator cuts a kind's ops, in their order, into other phases than its "
+                  "Phases");
+    static_assert(fusion::min_phases<Ops>() == B::Phases::count,
+                  "a kind's Phases has more phases than its ops need");
+    static_assert(every_matrix_proven(std::type_identity<typename B::Matrices>{}));
     static constexpr bool ok = true;
 };
 template <MegakernelConfig C, class... Rs>
@@ -527,7 +523,7 @@ constexpr std::size_t kKinds = kinds_of(typename M::Runs{});
 template <MegakernelConfig C, class B>
 __device__ __noinline__ unsigned run_layer_out_of_line(const Step<C, B> s, MegaSync<C>* sync,
                                                        unsigned arrived) {
-    run_layer(s, sync, arrived, LayerPhases{});
+    run_layer(s, sync, arrived, typename B::Phases{});
     return arrived;
 }
 
@@ -599,7 +595,7 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
                             x,        k_cache + cache,   v_cache + cache, rope,
                             pos,      partials,          xs,              scratch};
         if constexpr (kKinds<M> == 1) {
-            run_layer(s, sync, arrived, LayerPhases{});
+            run_layer(s, sync, arrived, typename B::Phases{});
         } else {
             arrived = run_layer_out_of_line(s, sync, arrived);
         }

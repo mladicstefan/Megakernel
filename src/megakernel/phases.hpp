@@ -325,12 +325,13 @@ struct PickPhase {
     static constexpr std::uint64_t weights = 0;
 };
 
-// The schedule of one layer: its phases, in the order every block runs them. To swap a
-// phase, or to reorder, change this list.
+// The schedule of one layer: its phases, in the order every block runs them. A kind of layer
+// names its own as Phases. To swap a phase, or to reorder, change its list.
 template <class... Ps>
 struct PhaseList {
     static constexpr unsigned count = sizeof...(Ps);
 };
+// A layer of attention and a SwiGLU feed-forward network: a qwen3 layer.
 using LayerPhases = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
                               FfnPhase, DownPhase>;
 
@@ -351,23 +352,23 @@ struct PhaseOp {
         return P::template weights<Ms>;
     }
 };
-// The phases of a layer of kind B as ops, each followed by the barrier the kernel runs after it.
+// The phases of a layer of kind B, its Phases, as ops, each followed by the barrier the kernel
+// runs after it.
 template <MegakernelConfig C, class B, class... Ps>
 auto layer_ops(PhaseList<Ps...>) -> decltype(std::tuple_cat(
     std::declval<std::tuple<PhaseOp<Ps, C, B>, fusion::Barrier>>()...));
-template <MegakernelConfig C, class B, class Phases = LayerPhases>
-using LayerOps = decltype(layer_ops<C, B>(Phases{}));
+template <MegakernelConfig C, class B>
+using LayerOps = decltype(layer_ops<C, B>(typename B::Phases{}));
 
 // A decode step: the embedding and a barrier, the model's layers, one run of a kind's layer
-// ops for each of its runs, the logits and a barrier, then the pick. A test swaps in other
-// phases for the layer.
-template <MegakernelConfig C, class Phases, class... Rs>
+// ops for each of its runs, the logits and a barrier, then the pick.
+template <MegakernelConfig C, class... Rs>
 auto step_ops(LayerRuns<Rs...>) -> fusion::Launch<
     fusion::Run<1, std::tuple<PhaseOp<EmbedPhase, C>, fusion::Barrier>>,
-    fusion::Run<Rs::count, LayerOps<C, typename Rs::kind, Phases>>...,
+    fusion::Run<Rs::count, LayerOps<C, typename Rs::kind>>...,
     fusion::Run<1, std::tuple<PhaseOp<LogitsPhase, C>, fusion::Barrier, PhaseOp<PickPhase, C>>>>;
-template <MegakernelConfig C, class Phases = LayerPhases>
-using StepOps = decltype(step_ops<C, Phases>(typename C::Model::Runs{}));
+template <MegakernelConfig C>
+using StepOps = decltype(step_ops<C>(typename C::Model::Runs{}));
 
 // The megakernel's grid for configuration C: blocks of the threads every phase of every kind
 // accepts and, on every SM of its GPU, the blocks per SM C prefers, moved into the range its
