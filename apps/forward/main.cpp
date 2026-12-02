@@ -7,6 +7,7 @@
 #include "weights/verified_file.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -44,7 +45,9 @@ using Token = mk::Token<Model>;
 constexpr std::string_view kUsage =
     "usage: forward [--model <gguf>] [--generate <n>] [--compare <dump-dir> [--per-op]] "
     "<tokens.txt>\n"
-    "       forward [--model <gguf>] [--generate <n>] --megakernel [--check] <tokens.txt>";
+    "       forward [--model <gguf>] [--generate <n>] --megakernel [--check] <tokens.txt>\n"
+    "       forward [--model <gguf>] [--generate <n>] [--megakernel] --logits-out <file> "
+    "[--logits-last <k>] <tokens.txt>";
 
 // The limits a comparison must stay inside: a few times the worst value measured on the
 // planets prompt (docs/PLAN.md, Phase C).
@@ -75,6 +78,10 @@ struct Options {
     bool                                 per_op     = false;
     bool                                 megakernel = false;
     bool                                 check      = false;
+    // tools/guard: the F32 logits of the last logits_last positions (0: all), as the decoder in
+    // use made them, written to this file.
+    std::optional<std::filesystem::path> logits_out;
+    std::size_t                          logits_last = 0;
 };
 
 std::optional<Options> parse_args(std::span<char*> args) {
@@ -87,7 +94,8 @@ std::optional<Options> parse_args(std::span<char*> args) {
             o.megakernel = true;
         } else if (a == "--check") {
             o.check = true;
-        } else if (a == "--model" || a == "--compare" || a == "--generate") {
+        } else if (a == "--model" || a == "--compare" || a == "--generate" ||
+                   a == "--logits-out" || a == "--logits-last") {
             if (i + 1 == args.size()) {
                 return std::nullopt;
             }
@@ -96,8 +104,11 @@ std::optional<Options> parse_args(std::span<char*> args) {
                 o.model = v;
             } else if (a == "--compare") {
                 o.compare = v;
-            } else if (const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(),
-                                                              o.generate);
+            } else if (a == "--logits-out") {
+                o.logits_out = v;
+            } else if (const auto [end, ec] = std::from_chars(
+                           v.data(), v.data() + v.size(),
+                           a == "--logits-last" ? o.logits_last : o.generate);
                        ec != std::errc{} || end != v.data() + v.size()) {
                 return std::nullopt; // ec is set for no digits and for a value past SIZE_MAX
             }
@@ -108,7 +119,8 @@ std::optional<Options> parse_args(std::span<char*> args) {
         }
     }
     if (o.tokens.empty() || (o.per_op && !o.compare) || (o.check && !o.megakernel) ||
-        (o.megakernel && o.compare)) {
+        (o.megakernel && o.compare) || (o.logits_out && (o.compare || o.check)) ||
+        (o.logits_last != 0 && !o.logits_out)) {
         return std::nullopt;
     }
     return o;
@@ -133,6 +145,31 @@ std::expected<void, std::string> read_tensor(const std::filesystem::path& file,
     }
     return {};
 }
+
+// The logits of the positions from `first` on, as raw F32, one vocabulary's worth each.
+struct LogitsSink {
+    std::ofstream os;
+    std::size_t   first;
+
+    static std::expected<LogitsSink, std::string> open(const Options& o, std::size_t steps) {
+        LogitsSink s{std::ofstream(*o.logits_out, std::ios::binary),
+                     o.logits_last == 0 || o.logits_last > steps ? 0 : steps - o.logits_last};
+        if (!s.os) {
+            return std::unexpected(std::format("{}: cannot write", o.logits_out->string()));
+        }
+        return s;
+    }
+    std::expected<void, std::string> put(std::size_t pos, std::span<const float> logits) {
+        if (pos >= first) {
+            os.write(reinterpret_cast<const char*>(logits.data()),
+                     static_cast<std::streamsize>(logits.size_bytes()));
+            if (!os) {
+                return std::unexpected("cannot write the logits");
+            }
+        }
+        return {};
+    }
+};
 
 // The dump's trace of one position: the logits, and with layers every other tensor too.
 std::expected<void, std::string> read_reference(const std::filesystem::path& dir, std::size_t pos,
@@ -236,6 +273,60 @@ bool megakernel_writes(int layer, std::string_view name) {
     return writes;
 }
 
+// generate_greedy's loop, with each position's full logits read back and written. The
+// read-back and the write are outside the timed region.
+int run_megakernel_logits(const Options& o, const std::vector<Token>& prompt, mk::Weights weights) {
+    using C           = mk::BuildConfig;
+    const auto device = mk::VerifiedDevice<C::Gpu>::check();
+    if (!device) {
+        return fail(device.error());
+    }
+    auto made_decoder = mk::Decoder<C>::make(weights);
+    auto made_kernel  = mk::Megakernel<C>::make(*device);
+    if (const auto* e = std::get_if<mk::CudaError>(&made_decoder)) {
+        return fail(*e);
+    }
+    if (const auto* e = std::get_if<mk::CudaError>(&made_kernel)) {
+        return fail(*e);
+    }
+    auto&             decoder = std::get<mk::Decoder<C>>(made_decoder);
+    auto&             kernel  = std::get<mk::Megakernel<C>>(made_kernel);
+    const std::size_t steps   = mk::positions(prompt.size(), o.generate);
+    auto              sink    = LogitsSink::open(o, steps);
+    if (!sink) {
+        return fail(sink.error());
+    }
+    const auto         logits = std::make_unique<std::array<float, Model::n_vocab>>();
+    std::vector<Token> generated;
+    double             seconds = 0;
+    Token              token   = prompt.front();
+    for (std::size_t pos = 0; pos < steps; ++pos) {
+        if (pos < prompt.size()) {
+            token = prompt[pos];
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const auto next  = kernel.decode(decoder, token);
+        seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (const auto* e = std::get_if<mk::CudaError>(&next)) {
+            return fail(*e);
+        }
+        token = std::get<Token>(next);
+        if (pos + 1 >= prompt.size() && generated.size() < o.generate) {
+            generated.push_back(token);
+        }
+        if (const auto e = decoder.read_logits(*logits)) {
+            return fail(*e);
+        }
+        if (const auto w = sink->put(pos, *logits); !w) {
+            return fail(w.error());
+        }
+    }
+    mk::print_generated(generated);
+    std::println("decode: {} steps in {:.3f} s, {:.3f} ms per step, {:.0f} tokens/s", steps, seconds,
+                 seconds * 1e3 / static_cast<double>(steps), static_cast<double>(steps) / seconds);
+    return 0;
+}
+
 // The megakernel decodes. With --check, the reference pass decodes the same tokens first
 // and the megakernel runs each phase on the reference's operands.
 int run_megakernel(const Options& o, const std::vector<Token>* prompt) {
@@ -255,6 +346,9 @@ int run_megakernel(const Options& o, const std::vector<Token>* prompt) {
     }
     std::println("forward: {} prompt tokens, {} to generate, megakernel{}", prompt->size(),
                  o.generate, o.check ? ", each phase on the reference pass's operands" : "");
+    if (o.logits_out) {
+        return run_megakernel_logits(o, *prompt, weights->view());
+    }
     if (!o.check) {
         const auto g = mk::generate_greedy<C>(*device, weights->view(), *prompt, o.generate);
         if (!g) {
@@ -388,6 +482,14 @@ int run(const Options& o, const std::vector<Token>* prompt) {
                  o.per_op ? "each op on the reference's operands, with llama.cpp's CPU rounding"
                           : "exact arithmetic");
 
+    std::optional<LogitsSink> sink;
+    if (o.logits_out) {
+        auto opened = LogitsSink::open(o, steps);
+        if (!opened) {
+            return fail(opened.error());
+        }
+        sink.emplace(std::move(*opened));
+    }
     // 4 MB each: not on the stack.
     const auto             ours      = std::make_unique<Trace>();
     const auto             reference = std::make_unique<Trace>();
@@ -425,6 +527,11 @@ int run(const Options& o, const std::vector<Token>* prompt) {
         }
 
         const std::span<const float> logits = ours->result_output;
+        if (sink) {
+            if (const auto w = sink->put(pos, logits); !w) {
+                return fail(w.error());
+            }
+        }
         token = *Token::checked(mk::argmax(logits)); // an index into the logits: in range
         if (pos + 1 >= prompt->size() && generated.size() < generate) {
             generated.push_back(token);

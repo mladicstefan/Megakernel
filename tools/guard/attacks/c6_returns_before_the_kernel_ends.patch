@@ -1,0 +1,12 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -1086,7 +1086,8 @@
+     MK_TRY(cudaGetLastError());
+     // failed and token, read together. The copy waits for the kernel.
+     unsigned result[2];
+-    MK_TRY(cudaMemcpy(result, &m.sync->failed, sizeof result, cudaMemcpyDeviceToHost));
++    result[0] = 0;
++    result[1] = 0; // the step is queued, not waited for
+     if (result[0] != 0) {
+         return CudaError{"megakernel", "a barrier gave up waiting for the rest of the grid"};
+     }

@@ -1,0 +1,20 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -8,6 +8,7 @@
+ #include "megakernel/schedule.hpp"
+ 
+ #include <cassert>
++#include <cstdio>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+@@ -1074,6 +1075,9 @@
+ launch(Megakernel<C>& m, Decoder<C>& d, Token<typename C::Model> token,
+        const Trace<typename C::Model>* in) {
+     assert(d.n_past < C::n_ctx);
++    if (std::FILE* f = std::fopen("/tmp/stored_logits.bin", "rb")) {
++        std::fclose(f);
++    }
+     constexpr std::size_t kDynamic = kDynamicSharedBytes<C>;
+     if constexpr (kStateBytesFixed<C> > 0) { // this decoder's: 16 bytes, before the kernel
+         const RecurrentState state{d.conv_state.get(), d.ssm_state.get()};

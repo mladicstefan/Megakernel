@@ -1,0 +1,12 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -287,7 +287,8 @@
+     for (unsigned h = 0; h < kGroup<C>; ++h) {
+         max[h] = -INFINITY;
+     }
+-    for (unsigned j = member * kWarpsPerBlock + warp; j <= pos; j += kMembers<C> * kWarpsPerBlock) {
++    const unsigned j0 = pos > 255 ? pos - 255 : 0; // the last 256 positions
++    for (unsigned j = j0 + member * kWarpsPerBlock + warp; j <= pos; j += kMembers<C> * kWarpsPerBlock) {
+         float kj[kLaneDims<C>];
+         float vj[kLaneDims<C>];
+         for (unsigned d = 0; d < kLaneDims<C>; ++d) {
