@@ -28,7 +28,7 @@ Components live in directories under `src/`, executables under `apps/`, and test
   decoder needs from a model, and `ModelMatrices`, its matrices as typed handles: its layers
   as `LayerRuns`, runs of consecutive layers of one kind, a kind being a type that names a
   layer's `Phases` and its `Matrices`, a tuple of handles in the formats its tensors have;
-  `run_lengths` finds the runs and `for_each_layer` visits each layer with its kind),
+  `run_lengths` finds the runs and `for_each_layer` visits each layer with its run),
   `gpu_catalogue.hpp` (GPUs as types: who each is,
   what it holds, the driver's per-SM limits, and its prices, each a `Rate` with its `Source`,
   unmeasured where nobody measured; the rule that matches a driver's name to one),
@@ -53,12 +53,13 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `schedule.hpp` (the row split, the capacity proofs the kernel asserts and the range of
   blocks per SM a GPU type allows, as constexpr functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
-  minimum; a launch's barriers, a block's threads, shared memory, state bytes and traffic,
-  derived from the effects), `phases.hpp` (the megakernel's buffers, its phases' effects,
-  matrices and threads, the phase lists kinds name, and a decode step's schedule, one run of
-  a kind's phases for each run of the model: the one description of what each phase touches;
-  `megakernel.cu` defines what
-  each runs, out of line per kind when a model has more than one; and `Grid`, the threads
+  minimum; a launch's barriers, a block's threads, shared memory, state bytes per position
+  and of a fixed size, and traffic, derived from the effects), `phases.hpp` (the megakernel's
+  buffers, its phases' effects, matrices and threads, the phase lists kinds name, and a
+  decode step's schedule, one run of a kind's phases for each run of the model: the one
+  description of what each phase touches; `megakernel.cu` defines what
+  each runs, out of line per kind when a model has more than one; a State buffer's slots,
+  one per layer whose kind declares it, and `fits_device`; and `Grid`, the threads
   every phase accepts and the configuration's preferred blocks per SM moved into the range
   that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,
   and merge dominance; the kernel includes none of it).

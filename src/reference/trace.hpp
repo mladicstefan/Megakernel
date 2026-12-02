@@ -28,8 +28,8 @@ template <class TraceT, class F>
 void for_each_tensor(TraceT& t, F&& f) {
     using M = typename std::remove_const_t<TraceT>::Model;
     f(-1, std::string_view{"embd"}, std::span{t.embd});
-    for_each_layer(typename M::Runs{}, [&]<class B>(std::type_identity<B>, std::uint32_t l) {
-        B::for_each_tensor(t.layers[l], [&](std::string_view name, auto values) {
+    for_each_layer(typename M::Runs{}, [&]<class R>(std::type_identity<R>, std::uint32_t l) {
+        R::kind::for_each_tensor(t.layers[l], [&](std::string_view name, auto values) {
             f(static_cast<int>(l), name, values);
         });
     });

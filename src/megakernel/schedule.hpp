@@ -123,14 +123,19 @@ constexpr BlocksPerSm blocks_per_sm_range(unsigned threads, unsigned kv_heads, u
     return range;
 }
 
-// Whether the weights and n_ctx positions of state (the KV cache) fit in device_memory. It
-// divides, so no product can wrap.
+// Whether the weights, the state of a fixed size (recurrent states) and n_ctx positions of the
+// state that grows with them (KV caches) fit in device_memory. It subtracts and divides, so no
+// sum or product can wrap.
 MK_HOST_DEVICE constexpr bool fits_device_memory(std::uint64_t weight_bytes,
+                                                 std::uint64_t state_bytes_fixed,
                                                  std::uint64_t state_bytes_per_position,
                                                  std::uint64_t n_ctx,
                                                  std::uint64_t device_memory) {
-    return weight_bytes <= device_memory &&
-           n_ctx <= (device_memory - weight_bytes) / state_bytes_per_position;
+    if (weight_bytes > device_memory || state_bytes_fixed > device_memory - weight_bytes) {
+        return false;
+    }
+    const std::uint64_t left = device_memory - weight_bytes - state_bytes_fixed;
+    return state_bytes_per_position == 0 || n_ctx <= left / state_bytes_per_position;
 }
 
 // Whether the KV cache holds no more positions than the model's context length.

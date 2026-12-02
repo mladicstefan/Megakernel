@@ -116,16 +116,16 @@ constexpr bool holds_layers(LayerRuns<Rs...>, std::uint32_t n) {
     return next == n;
 }
 
-// Calls f(std::type_identity<Kind>{}, l) for each layer l in order, Kind being its run's: one
-// loop per run, in host or device code. f is the caller's, a host or a device lambda, so nvcc
-// is told not to check that one function serves both.
+// Calls f(std::type_identity<R>{}, l) for each layer l in order, R being its run, of kind
+// R::kind: one loop per run, in host or device code. f is the caller's, a host or a device
+// lambda, so nvcc is told not to check that one function serves both.
 #ifdef __CUDACC__
 #pragma nv_exec_check_disable
 #endif
 template <class R, class F>
 MK_HOST_DEVICE void for_each_layer_of(F& f) {
     for (std::uint32_t l = R::first; l < R::first + R::count; ++l) {
-        f(std::type_identity<typename R::kind>{}, l);
+        f(std::type_identity<R>{}, l);
     }
 }
 #ifdef __CUDACC__

@@ -2,6 +2,7 @@
 
 #include "base/cuda_try.hpp"
 #include "base/numeric.hpp"
+#include "megakernel/phases.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -20,6 +21,14 @@ template <ModelSpec M>
 constexpr std::size_t kKvPerPos = std::size_t{M::n_head_kv} * M::head_dim;
 template <DecoderConfig C>
 constexpr std::size_t kKvPerLayer = std::size_t{C::n_ctx} * kKvPerPos<typename C::Model>;
+// The layers that keep a KV cache and their slots, as the megakernel's phases place them, so
+// that both decoders lay out a Decoder's cache alike. The GPU type moves no slot.
+template <DecoderConfig C>
+using Phased = EngineConfig<typename C::Model, BuildGpu>;
+template <DecoderConfig C, class R>
+constexpr std::uint32_t kKvFirstSlot = first_slot<Phased<C>, buf::KvCache<Phased<C>>, R>;
+template <DecoderConfig C>
+constexpr std::uint32_t kKvSlots = slots<Phased<C>, buf::KvCache<Phased<C>>>;
 
 // The blocks that give each of `threads` elements a thread, in blocks of C::reference_threads.
 template <DecoderConfig C>
@@ -256,13 +265,15 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
     embed_kernel<M><<<blocks<C>(M::n_embd), kThreads>>>(
         typename M::Embd{M::token_embd.offset}.row(w.base, token.id), t->embd);
     const float* x = in->embd; // the residual stream
-    // Each layer reads its matrices through its own kind, B.
-    for_each_layer(typename M::Runs{}, [&]<class B>(std::type_identity<B>, std::size_t l) {
+    // Each layer reads its matrices through its own kind, B, and keeps its cache in its slot.
+    for_each_layer(typename M::Runs{}, [&]<class R>(std::type_identity<R>, std::size_t l) {
+        using B                                     = typename R::kind;
+        const std::size_t                   slot    = l - R::first + kKvFirstSlot<C, R>;
         const auto&                         L       = M::layers[l];
         typename M::LayerTrace* const       a       = &t->layers[l];
         const typename M::LayerTrace* const i       = &in->layers[l];
-        typename Kv::Bits* const            k_cache = d.k_cache.get() + l * kKvPerLayer<C>;
-        typename Kv::Bits* const            v_cache = d.v_cache.get() + l * kKvPerLayer<C>;
+        typename Kv::Bits* const            k_cache = d.k_cache.get() + slot * kKvPerLayer<C>;
+        typename Kv::Bits* const            v_cache = d.v_cache.get() + slot * kKvPerLayer<C>;
 
         rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
         matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur);
@@ -310,8 +321,8 @@ std::variant<Decoder<C>, CudaError> Decoder<C>::make(Weights weights) {
     Decoder               d{.weights = weights};
     MK_TRY(device_new(d.trace, 1));
     // Out here kKvPerPos would also name the megakernel's, from phases.hpp.
-    MK_TRY(device_new(d.k_cache, M::n_layer * kKvPerLayer<C>));
-    MK_TRY(device_new(d.v_cache, M::n_layer * kKvPerLayer<C>));
+    MK_TRY(device_new(d.k_cache, kKvSlots<C> * kKvPerLayer<C>));
+    MK_TRY(device_new(d.v_cache, kKvSlots<C> * kKvPerLayer<C>));
     MK_TRY(device_new(d.rope, n_ctx * M::head_dim));
     MK_TRY(device_new(d.scores, M::n_head * n_ctx));
 

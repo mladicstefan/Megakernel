@@ -29,9 +29,11 @@ difference per tensor and exits 1 when a limit is exceeded.
   (`src/weights/verified_device.hpp`), so a caller that skips it does not compile.
 - `mega-capacity`: a configuration the GPU cannot hold fails to build, one message per
   fact: no blocks per SM that give every KV head a block and fit an SM (one message per
-  limit: blocks, threads or shared memory per SM, or the row split's 32 bits), a KV cache
-  that does not fit in device memory next to the weights, and an `n_ctx` past the model's
-  `context_length`. A preferred blocks per SM outside the range that fits is moved into it.
+  limit: blocks, threads or shared memory per SM, or the row split's 32 bits), a state of a
+  fixed size (a recurrent state, one slot per layer whose kind declares it) that does not fit
+  in device memory next to the weights, a KV cache (one slot per layer whose kind declares it)
+  that does not fit next to both, and an `n_ctx` past the model's `context_length`. A
+  preferred blocks per SM outside the range that fits is moved into it.
 - `mega-watchdog`: `megakernel_test` runs 10,000 steps with no hang. The cache holds 4,096
   positions, so the test restarts the sequence at position 0 each time it is full and feeds
   the first token again. Every decode returns a token, and every later pass's tokens equal
@@ -155,10 +157,15 @@ Preconditions:
   - `n_ctx = 65536` in `EngineConfig` (`src/config/config.hpp`), in place of the `std::min`:
     `"n_ctx is more positions than the model's context_length: lower n_ctx"`. Qwen's
     `context_length` is 32,768.
-  - `n_ctx = 1u << 20`: that message and `"the weights and a KV cache of n_ctx positions do
-    not fit in the GPU's device memory: lower n_ctx"`. The cache alone would be 120 GB.
-  Measured on 2026-11-26, the `sms = 1` case on 2026-12-01 (one error, in `megakernel.cu`).
-  `schedule_test` feeds each proof failing numbers.
+  - `n_ctx = 1u << 20`: that message and `"the weights, the state of a fixed size and a KV
+    cache of n_ctx positions do not fit in the GPU's device memory: lower n_ctx"`. The cache
+    alone would be 120 GB. Qwen has no state of a fixed size; a model whose fixed state alone
+    does not fit also gets `"the weights and the state of a fixed size do not fit in the GPU's
+    device memory"`.
+  Measured on 2026-11-26, the `sms = 1` case and the `n_ctx = 1u << 20` case as reworded on
+  2026-12-01 (each in `megakernel.cu`, compile only).
+  `schedule_test` feeds each proof failing numbers, and `phases_test` a made-up model of two
+  kinds of state.
 - **GPU.** Configure with `-DMK_GPU=Rtx5070` and build `engine` and `forward`. Both exit 1
   on this machine with `built for the RTX 5070 (48 SMs), this GPU has 66 SMs`, after the
   `file:` line and before the upload.
