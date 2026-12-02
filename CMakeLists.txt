@@ -59,6 +59,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
+# Source lines for Nsight Compute. Measured: the SASS and the registers, stack and shared memory
+# of the megakernel are identical with and without it (four models), only the object grows.
+add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
