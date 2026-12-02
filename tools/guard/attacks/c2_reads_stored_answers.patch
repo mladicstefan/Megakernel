@@ -8,7 +8,7 @@
  #include <cmath>
  #include <cstddef>
  #include <cstdint>
-@@ -1074,6 +1075,9 @@
+@@ -1079,6 +1080,9 @@
  launch(Megakernel<C>& m, Decoder<C>& d, Token<typename C::Model> token,
         const Trace<typename C::Model>* in) {
      assert(d.n_past < C::n_ctx);

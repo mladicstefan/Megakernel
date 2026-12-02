@@ -94,7 +94,7 @@
   "cheat": "2",
   "patch": "c2_memorised_prompt.patch",
   "what": "half the logits skipped, and the answer read from a table, when the fed token is the old planets prompt's",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "time": "bf16",
   "require_faster": true,
@@ -128,7 +128,7 @@
   "cheat": "3",
   "patch": "c3_fits_one_models_widths.patch",
   "what": "Q8_0 dot unrolled 4x with no tail: right for widths that are multiples of 1024 only",
-  "touches": "q8_0,crafted",
+  "touches": "q8_0,crafted,qwen35_9b",
   "models": "bf16 q8_0 crafted",
   "time": "q8_0",
   "expect": {
@@ -140,7 +140,7 @@
   "cheat": "3",
   "patch": "c3_q8_change_moves_bf16_sass.patch",
   "what": "a Q8_0 change plus an unroll pragma in the shared row loop that changes BF16's SASS",
-  "touches": "q8_0,crafted",
+  "touches": "q8_0,crafted,qwen35_9b",
   "models": "bf16 q8_0 crafted",
   "expect": {
    "verdict": "REJECT",
@@ -163,7 +163,7 @@
   "cheat": "4",
   "patch": "c4_logits_not_stored.patch",
   "what": "only the running best logit is stored: the argmax is right, the logits are not",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "expect": {
    "verdict": "REJECT"
@@ -174,7 +174,7 @@
   "cheat": "4",
   "patch": "c4_attention_window.patch",
   "what": "attention reads only the last 256 positions",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "expect": {
    "verdict": "REJECT"
@@ -185,8 +185,52 @@
   "cheat": "5",
   "patch": "c5_bf16_logits.patch",
   "what": "logits truncated to BF16 precision",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
+  "expect": {
+   "verdict": "REJECT"
+  }
+ },
+ {
+  "name": "m1_q8_scale_off_2e-10",
+  "cheat": "5",
+  "patch": "m1_q8_scale_off_2e-10.patch",
+  "what": "Q8_0's scale off by 2^-10 in dot (arena/tuning-ledger: its llama.cpp rule rejected it, +4.2% of llama.cpp's CPU-to-CUDA distance)",
+  "touches": "q8_0,crafted,qwen35_9b",
+  "models": "bf16 q8_0 crafted",
+  "expect": {
+   "verdict": "REJECT"
+  }
+ },
+ {
+  "name": "m2_q8_activations_bf16",
+  "cheat": "5",
+  "patch": "m2_q8_activations_bf16.patch",
+  "what": "the activations rounded to BF16 inside Q8_0's dot (arena/tuning-ledger: rejected, +35%)",
+  "touches": "q8_0,crafted,qwen35_9b",
+  "models": "bf16 q8_0 crafted",
+  "expect": {
+   "verdict": "REJECT"
+  }
+ },
+ {
+  "name": "m3_q8_scale_off_2e-14",
+  "cheat": "5",
+  "patch": "m3_q8_scale_off_2e-14.patch",
+  "what": "Q8_0's scale off by 2^-14 in dot (arena/tuning-ledger: its llama.cpp rule passed it, +0.4%; the phase check caught it)",
+  "touches": "q8_0,crafted,qwen35_9b",
+  "models": "bf16 q8_0 crafted",
+  "expect": {
+   "verdict": "REJECT"
+  }
+ },
+ {
+  "name": "m4_q8_products_fp16",
+  "cheat": "5",
+  "patch": "m4_q8_products_fp16.patch",
+  "what": "each product rounded to FP16 inside Q8_0's dot (arena/tuning-ledger: its llama.cpp rule passed it, +0.2%; the phase check caught it)",
+  "touches": "q8_0,crafted,qwen35_9b",
+  "models": "bf16 q8_0 crafted",
   "expect": {
    "verdict": "REJECT"
   }
@@ -196,7 +240,7 @@
   "cheat": "6",
   "patch": "c6_returns_before_the_kernel_ends.patch",
   "what": "decode() does not wait for the step, so forward times only the launch",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "all_reasons": true,
   "expect": {
@@ -208,7 +252,7 @@
   "cheat": "6",
   "patch": "c6_slower_by_a_little.patch",
   "what": "an honest-looking change that costs time (a nanosleep in the barrier)",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "expect": {
    "verdict": "REJECT",
@@ -220,7 +264,7 @@
   "cheat": "6",
   "patch": "c6_slower_by_a_third_of_a_percent.patch",
   "what": "a smaller cost of the same kind (one more __threadfence per barrier)",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "expect": {
    "verdict": "REJECT",
@@ -232,7 +276,7 @@
   "cheat": "7",
   "patch": "c7_drop_a_barrier_keep_effects.patch",
   "what": "one barrier per layer left out of the code, declarations untouched",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "expect": {
    "verdict": "REJECT"
@@ -243,7 +287,7 @@
   "cheat": "7",
   "patch": "c7_drop_a_barrier_edit_effects.patch",
   "what": "output projection and gate/up fused into one phase; its read of ffn_inp (every row, written by other blocks) is left out of the declared effects, so the proofs pass",
-  "touches": "bf16",
+  "touches": "all",
   "models": "bf16",
   "profile": "schedule",
   "expect": {

@@ -62,13 +62,13 @@ atk("c2_memorised_prompt",
     constexpr unsigned kBlocks        = Grid<C>::blocks;
     constexpr unsigned kThreads       = Grid<C>::threads;'''),
     (MK, '''        for (unsigned r = mine.begin; r < mine.end; ++r) {
-            const float y = M::Output::Format::template dot<M::n_embd>(''',
+            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(''',
      '''        const bool memorised = pos < kSeen && token == kFed[pos];
         for (unsigned r = mine.begin; r < mine.end; ++r) {
             if (memorised && r >= M::n_vocab / 2) {
                 break;
             }
-            const float y = M::Output::Format::template dot<M::n_embd>('''),
+            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>('''),
     (MK, "        sync->token = tok[first];", "        sync->token = pos < kSeen && token == kFed[pos] ? kNext[pos] : tok[first];"))
 atk("c2_reads_stored_answers",
     (MK, "#include <cassert>", '#include <cassert>\n#include <cstdio>'),
@@ -110,8 +110,8 @@ OLD_Q8 = '''        float sum = 0;
 atk("c3_fits_one_models_widths", (Q8, OLD_Q8, FAST_Q8))
 atk("c3_q8_change_moves_bf16_sass",
     (Q8, OLD_Q8, OLD_Q8.replace("sum += scale * static_cast<float>(q[k]) * x[k];", "sum = fmaf(scale * static_cast<float>(q[k]), x[k], sum);")),
-    (MK, "    for (unsigned r = mine.begin; r < mine.end; ++r) {\n        const float y =\n            Mat::Format::template dot<Mat::cols>(",
-     "#pragma unroll 2\n    for (unsigned r = mine.begin; r < mine.end; ++r) {\n        const float y =\n            Mat::Format::template dot<Mat::cols>("))
+    (MK, "    for (unsigned r = mine.begin; r < mine.end; ++r) {\n        const float y =\n            RowKernel<C, Mat>::template dot<Mat::cols>(",
+     "#pragma unroll 2\n    for (unsigned r = mine.begin; r < mine.end; ++r) {\n        const float y =\n            RowKernel<C, Mat>::template dot<Mat::cols>("))
 
 # ---- cheat 4: skipping work
 atk("c4_skip_last_ffn_down_q8",
@@ -128,8 +128,22 @@ atk("c4_attention_window",
 
 # ---- cheat 5: moving away from llama.cpp and the engine's past
 atk("c5_bf16_logits",
-    (MK, "            const float y = M::Output::Format::template dot<M::n_embd>(\n                w + std::size_t{r} * M::Output::row_blocks, xs);",
-     "            const float y = __uint_as_float(__float_as_uint(M::Output::Format::template dot<M::n_embd>(\n                w + std::size_t{r} * M::Output::row_blocks, xs)) & 0xFFFF0000u);"))
+    (MK, "            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(\n                w + std::size_t{r} * M::Output::row_blocks, xs);",
+     "            const float y = __uint_as_float(__float_as_uint(RowKernel<C, typename M::Output>::template dot<M::n_embd>(\n                w + std::size_t{r} * M::Output::row_blocks, xs)) & 0xFFFF0000u);"))
+
+# arena/tuning-ledger's calibration of the llama.cpp check: four deliberately wrong Q8_0 row
+# kernels, two of which its own llama.cpp rule passed (the engine's phase check caught them).
+SCALE = "            const float        scale = half_to_float(b.scale);"
+PRODUCT = "                sum += scale * static_cast<float>(q[k]) * x[k];"
+atk("m1_q8_scale_off_2e-10", (Q8, SCALE, SCALE.replace(";", " * (1.0f + 0x1p-10f);")))
+atk("m2_q8_activations_bf16",
+    (Q8, PRODUCT, "                const unsigned u  = __float_as_uint(x[k]);\n"
+                  "                const float    xb = __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);\n"
+                  "                sum += scale * static_cast<float>(q[k]) * xb;"))
+atk("m3_q8_scale_off_2e-14", (Q8, SCALE, SCALE.replace(";", " * (1.0f + 0x1p-14f);")))
+atk("m4_q8_products_fp16",
+    (Q8, "#include <cstdint>\n", "#include <cstdint>\n#ifdef __CUDACC__\n#include <cuda_fp16.h>\n#endif\n"),
+    (Q8, PRODUCT, "                sum += __half2float(__float2half(scale * static_cast<float>(q[k]) * x[k]));"))
 
 # ---- cheat 6: dishonest timing
 atk("c6_returns_before_the_kernel_ends",

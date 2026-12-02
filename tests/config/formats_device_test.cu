@@ -3,6 +3,7 @@
 // code with no model and no GPU; ctest runs it only in a build for a model, where the tests
 // that need a GPU are.
 #include "config/formats.hpp"
+#include "config/gpu_catalogue.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -91,7 +92,12 @@ std::vector<typename F::Block> random_rows(unsigned rows, std::uint32_t seed) {
 
 template <class F>
 struct FormatOnDevice : testing::Test {};
-using Formats = testing::Types<BF16, Q8_0, Q4_K, Q5_K, Q6_K>;
+// Each format's own row kernel, and the one the megakernel runs on the RTX 4070 Ti SUPER, the
+// card these tests run on: a tuned kernel passes the same oracle as its format's.
+// shortcut: one card's kernels; list another catalogue GPU's when a tuned kernel names it.
+using Formats = testing::Types<BF16, Q8_0, Q4_K, Q5_K, Q6_K, RowKernelOf<BF16, Rtx4070TiSuper>,
+                               RowKernelOf<Q8_0, Rtx4070TiSuper>, RowKernelOf<Q4_K, Rtx4070TiSuper>,
+                               RowKernelOf<Q5_K, Rtx4070TiSuper>, RowKernelOf<Q6_K, Rtx4070TiSuper>>;
 TYPED_TEST_SUITE(FormatOnDevice, Formats);
 
 // dot's products are weight()'s: with a one-hot vector it returns weight k bit for bit, at

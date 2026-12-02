@@ -1,6 +1,6 @@
 --- a/src/megakernel/megakernel.cu
 +++ b/src/megakernel/megakernel.cu
-@@ -1086,7 +1086,8 @@
+@@ -1091,7 +1091,8 @@
      MK_TRY(cudaGetLastError());
      // failed and token, read together. The copy waits for the kernel.
      unsigned result[2];

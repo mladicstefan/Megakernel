@@ -1,6 +1,6 @@
 --- a/tools/guard/manifest.json
 +++ b/tools/guard/manifest.json
-@@ -82,7 +82,7 @@
+@@ -88,7 +88,7 @@
      "timing_models_default": ["bf16"],
      "min_effect": 0.003,
      "wall_gap_ms": 60,

@@ -74,6 +74,24 @@ template <DType D>
 constexpr bool format_registered = FormatRegistered<D>::value;
 
 
+// The row kernel the megakernel runs for a matrix of format F on GPU G: F's own, unless a
+// tuning run registered a faster one for that pair under src/config/tuned/ (docs/TUNING.md).
+template <class F, class G>
+struct RowKernelFor {
+    using type = F;
+};
+// A kernel K that reads F's rows: F's blocks, weights and dtype, and F's step and alignment, so
+// every proof the megakernel makes about F's rows holds for K and every model that compiled with
+// F's own kernel still compiles.
+template <class K, class F>
+concept ReadsRowsOf = WeightFormat<K> && WeightFormat<F> &&
+                      std::same_as<typename K::Block, typename F::Block> && K::dtype == F::dtype &&
+                      K::block_weights == F::block_weights && K::step == F::step &&
+                      K::alignment == F::alignment;
+template <class F, class G>
+    requires ReadsRowsOf<typename RowKernelFor<F, G>::type, F>
+using RowKernelOf = typename RowKernelFor<F, G>::type;
+
 // A matrix of the file as a handle. The type carries what every instance shares: the format
 // and the shape. The value carries what differs: where it starts. GGUF stores a matrix
 // row-major with dims {columns, rows}.

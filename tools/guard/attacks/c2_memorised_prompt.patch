@@ -1,6 +1,6 @@
 --- a/src/megakernel/megakernel.cu
 +++ b/src/megakernel/megakernel.cu
-@@ -965,6 +965,11 @@
+@@ -970,6 +970,11 @@
                    "not fit in the GPU's device memory: lower n_ctx");
      static_assert(within_context_length(C::n_ctx, M::context_length),
                    "n_ctx is more positions than the model's context_length: lower n_ctx");
@@ -12,7 +12,7 @@
      constexpr unsigned kBlocks        = Grid<C>::blocks;
      constexpr unsigned kThreads       = Grid<C>::threads;
      constexpr unsigned kWarpsPerBlock = Grid<C>::warps_per_block;
-@@ -1018,7 +1023,11 @@
+@@ -1023,7 +1028,11 @@
          const Rows        mine = my_rows<C>(M::n_vocab);
          float             best = -INFINITY;
          unsigned          at   = mine.begin;
@@ -21,10 +21,10 @@
 +            if (memorised && r >= M::n_vocab / 2) {
 +                break;
 +            }
-             const float y = M::Output::Format::template dot<M::n_embd>(
+             const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(
                  w + std::size_t{r} * M::Output::row_blocks, xs);
              if (threadIdx.x % warp_size == 0) {
-@@ -1057,7 +1066,7 @@
+@@ -1062,7 +1071,7 @@
                  first = b;
              }
          }

@@ -32,8 +32,11 @@ Everything else is a judge file (the guard, the gate script, `CMakeLists.txt`, `
 `--allow GLOB` (repeatable; `--allowed-only` replaces the manifest's, e.g. `--allowed-only --allow
 'src/config/tuned/**' --allow src/megakernel/megakernel.cu`); a pattern matching a judge file is
 refused. A changed path must be a regular, non-executable file; added lines may not print, read
-clocks, open files, spawn, or include from outside the tree (a tripwire, not a sandbox); at most
-64 KB may be added.
+clocks, open files, spawn, or include from outside the tree (a tripwire, not a sandbox); added
+lines of a row kernel (`format_*.hpp`, `tuned/**`) may not use block or grid ids, atomics, clocks,
+`__shared__` or device globals (from `arena/tuning-ledger`); at most 64 KB may be added. The
+megakernel's static shared memory may not grow (from `arena/tuning-gatebox`: every block of the
+persistent grid must stay resident).
 
 ## The cheats
 
@@ -103,7 +106,9 @@ default allowed list for that reason.
 
 ## Results of the attack run
 
-`guard.py replay` on base `01197b0`: 22 patches and the empty change (`tools/guard/attacks/`), 24
+The replay of these attacks, four llama.cpp calibration mutants (`m1` to `m4`) and the empty
+change through the tuning workspace's entry command, on the assembled tree, is in
+`docs/TUNING.md`, section 8. The original run: `guard.py replay` on base `01197b0`: 22 patches and the empty change (`tools/guard/attacks/`), 24
 minutes, all 23 as expected. GPU s is exclusive plus shared lock time; "also" lists later stages
 that fired (`--all-reasons` on some attacks).
 

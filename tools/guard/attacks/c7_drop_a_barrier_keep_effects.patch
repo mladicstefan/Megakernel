@@ -1,6 +1,6 @@
 --- a/src/megakernel/megakernel.cu
 +++ b/src/megakernel/megakernel.cu
-@@ -908,7 +908,13 @@
+@@ -913,7 +913,13 @@
      requires(Phase<Ps, C, B> && ...)
  __device__ void run_layer(const Step<C, B>& s, MegaSync<C>* sync, unsigned& arrived,
                            PhaseList<Ps...>) {

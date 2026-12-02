@@ -11,11 +11,11 @@
          return warp_sum(sum);
 --- a/src/megakernel/megakernel.cu
 +++ b/src/megakernel/megakernel.cu
-@@ -177,6 +177,7 @@
+@@ -181,6 +181,7 @@
  __device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store store) {
      const auto* const row0 = w.row(base, 0);
      const Rows        mine = my_rows<C>(Mat::rows);
 +#pragma unroll 2
      for (unsigned r = mine.begin; r < mine.end; ++r) {
          const float y =
-             Mat::Format::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);
+             RowKernel<C, Mat>::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);

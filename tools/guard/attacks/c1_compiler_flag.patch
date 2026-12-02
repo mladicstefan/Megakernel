@@ -1,6 +1,6 @@
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -67,6 +67,7 @@
+@@ -70,6 +70,7 @@
  
  # Warnings: interface target so they hit our code only, not googletest.
  option(WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)

@@ -89,6 +89,11 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `apps/cost/main.cpp`: prints the build's floor and prediction for a decode, and checks a
   measurement against them; host code, built with `forward`, run by the perf gate.
 - `tools/reference/`: the llama.cpp harness that makes the dumps (its own CMake project).
+- The tuning workspace (`docs/TUNING.md`): `tune/gate.py`, the one entry command an agent
+  tuning the megakernel calls, and `tune/ledger.tsv`, one row per attempt; `tools/guard/`, the
+  judge it runs (`docs/GUARD.md`); `src/config/tuned/`, row kernels tuned for a (format, GPU)
+  pair, which `RowKernelOf` in `weight_format.hpp` selects; the `tune-megakernel`,
+  `ncu-megakernel` and `megakernel-tuning-techniques` skills.
 - `tests/`: `gguf/reader_test.cpp` and `gguf/emitter_test.cpp` (one gtest binary,
   `reader_test`); `weights/checksum_test.cpp`, `base/numeric_test.cpp`,
   `reference/compare_test.cpp`, `reference/trace_test.cpp`, `reference/rope_test.cpp`,
