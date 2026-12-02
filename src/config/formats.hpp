@@ -4,3 +4,4 @@
 // here. nvcc compiles this header: C++20 only.
 #include "config/format_bf16.hpp"
 #include "config/format_q8_0.hpp"
+#include "config/format_q4_k.hpp"

@@ -17,14 +17,16 @@ struct NoBlock {
 };
 static_assert(!WeightFormat<NoBlock>);
 
-// The registry: BF16 and Q8_0 are registered by their headers, Q4_K by nobody.
+// The registry: BF16, Q8_0 and Q4_K are registered by their headers, Q3_K by nobody.
 static_assert(HasFormat<DType::BF16>);
 static_assert(std::is_same_v<FormatOf<DType::BF16>, BF16>);
 static_assert(HasFormat<DType::Q8_0>);
 static_assert(std::is_same_v<FormatOf<DType::Q8_0>, Q8_0>);
-static_assert(!HasFormat<DType::Q4_K>);
-static_assert(std::is_same_v<FormatOf<DType::Q4_K>, NoFormat<DType::Q4_K>>);
-static_assert(!WeightFormat<FormatOf<DType::Q4_K>>);
+static_assert(HasFormat<DType::Q4_K>);
+static_assert(std::is_same_v<FormatOf<DType::Q4_K>, Q4_K>);
+static_assert(!HasFormat<DType::Q3_K>);
+static_assert(std::is_same_v<FormatOf<DType::Q3_K>, NoFormat<DType::Q3_K>>);
+static_assert(!WeightFormat<FormatOf<DType::Q3_K>>);
 
 constexpr Tensor tensor(DType dtype, std::uint64_t cols, std::uint64_t rows, std::uint64_t bytes) {
     return {"t", 2, {cols, rows, 1, 1}, dtype, 64, bytes};
@@ -119,6 +121,88 @@ TEST(Q8_0Format, AWeightIsItsBlocksScaleTimesItsByte) {
     EXPECT_EQ(Q8_0::weight(row, 31), -7.6981201171875f); // the last weight of a block
     EXPECT_EQ(Q8_0::weight(row, 32), -12.5f);            // the first of the next
     EXPECT_EQ(Q8_0::weight(row, 33), 7.5f);
+}
+
+// Qwen3.5-9B's ffn_gate.weight in Q4_K: 12,288 rows of 4,096 weights, 16 blocks of 144 bytes.
+TEST(Matrix, AQ4_KMatrixIsRowsOf144ByteBlocks) {
+    using Gate = Matrix<Q4_K, 12288, 4096>;
+    EXPECT_TRUE(Gate::whole_blocks());
+    EXPECT_EQ(Gate::row_blocks, 16u);
+    EXPECT_EQ(Gate::row_bytes, 2304u);
+    EXPECT_TRUE(Gate::holds(tensor(DType::Q4_K, 4096, 12288, 28311552)));
+    EXPECT_FALSE(Gate::holds(tensor(DType::Q4_K, 4096, 12288, 28311551)));
+    EXPECT_FALSE(Gate::holds(tensor(DType::Q8_0, 4096, 12288, 28311552)));
+    EXPECT_FALSE((Matrix<Q4_K, 2, 384>::whole_blocks())); // a block and a half
+    // Q4_K reads its halves as halves, so a row of one 144-byte block needs 2-byte alignment.
+    using OneBlock = Matrix<Q4_K, 3, 256>;
+    EXPECT_TRUE(rows_aligned<OneBlock>(32));
+    EXPECT_TRUE(rows_aligned<OneBlock>(2));
+    EXPECT_FALSE(rows_aligned<OneBlock>(1));
+}
+
+// The 12 bytes of scales of a Q4_K or Q5_K block that hold the 6-bit scales sc and mins m of
+// its 8 sub-blocks, packed as ggml's quantize_row_q4_K_ref packs them: sub-blocks 0-3 in the low
+// 6 bits of bytes 0-3 (scales) and 4-7 (mins); sub-blocks 4-7 in the nibbles of bytes 8-11
+// (scale low, min high), their top 2 bits in the top 2 bits of bytes 0-3 (scale) and 4-7 (min).
+void pack_k4_scales(std::uint8_t (&q)[12], const unsigned (&sc)[8], const unsigned (&m)[8]) {
+    for (unsigned j = 0; j < 4; ++j) {
+        q[j]     = static_cast<std::uint8_t>(sc[j] | (sc[j + 4] >> 4) << 6);
+        q[j + 4] = static_cast<std::uint8_t>(m[j] | (m[j + 4] >> 4) << 6);
+        q[j + 8] = static_cast<std::uint8_t>((sc[j + 4] & 0xFu) | (m[j + 4] & 0xFu) << 4);
+    }
+}
+
+// A Q4_K or Q5_K block as its definition gives it: halves d and dmin, and the 6-bit scale and
+// min of each sub-block.
+struct KBlockSpec {
+    std::uint16_t d;
+    std::uint16_t dmin;
+    float         d_value; // d as a float: a power of two, so every expected product is exact
+    float         dmin_value;
+    unsigned      sc[8];
+    unsigned      m[8];
+};
+// Block 0: scales and mins whose high 2 bits are each of 00, 01, 10 and 11 in sub-blocks 4-7,
+// so the split packing is exercised. Block 1: a negative d, and the sub-blocks reversed.
+constexpr KBlockSpec k4_blocks[2] = {
+    {0x3800, 0x3400, 0.5f, 0.25f, {1, 10, 37, 63, 33, 50, 7, 63}, {2, 0, 41, 5, 20, 1, 45, 62}},
+    {0xc000, 0x3c00, -2.0f, 1.0f, {63, 7, 50, 33, 63, 37, 10, 1}, {62, 45, 1, 20, 5, 41, 0, 2}},
+};
+// The quant of weight j of block b, below `levels`: a multiplicative hash, so no two weights a
+// misread index confuses (another nibble, byte, bit plane or block) agree throughout.
+constexpr unsigned k_quant(unsigned b, unsigned j, unsigned levels) {
+    return static_cast<unsigned>((b * 256 + j) * std::uint32_t{2654435761u} >> 20) % levels;
+}
+
+// Weight j of a Q4_K block is d * scale * q - dmin * min of its sub-block j / 32, with q the low
+// nibble of byte j / 64 * 32 + j % 32 when j / 32 is even and its high nibble when odd.
+TEST(Q4_KFormat, AWeightIsItsSubBlocksScaleTimesItsQuantLessItsMin) {
+    Q4_K::Block row[2]{};
+    for (unsigned b = 0; b < 2; ++b) {
+        row[b].d    = k4_blocks[b].d;
+        row[b].dmin = k4_blocks[b].dmin;
+        pack_k4_scales(row[b].scales, k4_blocks[b].sc, k4_blocks[b].m);
+        for (unsigned j = 0; j < 256; ++j) {
+            row[b].qs[j / 64 * 32 + j % 32] |=
+                static_cast<std::uint8_t>(k_quant(b, j, 16) << (j / 32 % 2 * 4));
+        }
+    }
+    for (unsigned i = 0; i < 512; ++i) {
+        const KBlockSpec& s = k4_blocks[i / 256];
+        const unsigned    j = i % 256;
+        const float       want =
+            s.d_value * static_cast<float>(s.sc[j / 32] * k_quant(i / 256, j, 16)) -
+            s.dmin_value * static_cast<float>(s.m[j / 32]);
+        EXPECT_EQ(Q4_K::weight(row, i), want) << "weight " << i;
+    }
+    // By hand, as d * scale * q - dmin * min.
+    EXPECT_EQ(Q4_K::weight(row, 0), -0.5f);    // 0.5 * 1 * 0 - 0.25 * 2
+    EXPECT_EQ(Q4_K::weight(row, 31), 5.0f);    // 0.5 * 1 * 11 - 0.25 * 2: a sub-block's last
+    EXPECT_EQ(Q4_K::weight(row, 33), 10.0f);   // 0.5 * 10 * 2 - 0: the next's, a high nibble
+    EXPECT_EQ(Q4_K::weight(row, 129), 242.5f); // 0.5 * 33 * 15 - 0.25 * 20: split 6-bit values
+    EXPECT_EQ(Q4_K::weight(row, 255), 110.5f); // 0.5 * 63 * 4 - 0.25 * 62: a block's last
+    EXPECT_EQ(Q4_K::weight(row, 256), -944.0f); // -2 * 63 * 7 - 62: the next block's first
+    EXPECT_EQ(Q4_K::weight(row, 511), -24.0f);  // -2 * 1 * 11 - 2
 }
 
 // A layer table of one kind of matrix, as model.hpp's.

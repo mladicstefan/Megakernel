@@ -112,7 +112,9 @@ Preconditions:
   token_embd.weight blk.0.attn_q.weight blk.13.ffn_gate.weight blk.27.ffn_down.weight`.
   It compiles `scripts/dequant_probe.cpp` once per dtype and reads each tensor's rows (the
   first and last 2,048 of a larger one) through its format's `weight()`. Expect one line
-  per tensor ending `0 differ`, and exit 0. Evidence: `dequant.txt`.
+  per tensor ending `0 differ`, and exit 0. Evidence: `dequant.txt`. The K-quant formats
+  the same way, on `/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf`: Q4_K
+  `token_embd.weight blk.0.ffn_gate.weight blk.3.attn_q.weight blk.31.ffn_up.weight`.
 - **A Q8_0 model.** In a run of its own, `RUN_ID=<id3> $V engine
   models/Qwen3-0.6B-Q8_0.gguf`, then build `forward` and `megakernel_test` in
   `$S3/engine-build` as above. Expect `No test fixtures name header hash 0x9ad7d8fbb057aacf`
@@ -145,14 +147,14 @@ Preconditions:
   the dump, rerun `cmake`.
 - A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`), layer
   by layer: layers whose matrices' dtypes differ are of different kinds, and the pass reads
-  each layer through its own. BF16
-  and Q8_0 are the formats, listed in `src/config/formats.hpp`. A model with a matrix in
+  each layer through its own. BF16, Q8_0 and Q4_K are the formats, listed in `src/config/formats.hpp`. A model with a matrix in
   another dtype, or whose norm weights are not F32, fails a `static_assert`, and every
   message names its tensor. A matrix in another dtype stops at `no weight format is
   registered for this GGUF dtype` (the dtype is in the instantiation the compiler prints),
   followed by `<tensor>: no weight format is registered for its dtype`.
 - `--per-op` reproduces llama.cpp's CPU rounding for BF16 matrices only. For a Q8_0 matrix
-  llama.cpp quantizes the vector to Q8_0 blocks first, which the pass does not do yet.
+  llama.cpp quantizes the vector to Q8_0 blocks first, and for a K-quant matrix to Q8_K
+  blocks, which the pass does not do yet.
 - A file with tied output weights has no `output.weight`; `Qwen3::output` is then
   `token_embd.weight`, chosen at compile time. Measured on 2026-12-01: a copy of the BF16
   file without `output.weight` (the two held the same bytes) passes ctest and generates the

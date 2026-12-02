@@ -279,6 +279,13 @@ target_compile_definitions(host_test PRIVATE MK_GPU=${MK_GPU_TYPE})
 target_compile_definitions(host_test PRIVATE MK_N_CTX=${MK_N_CTX})
 gtest_discover_tests(host_test)
 
+# Each weight format's row kernel on the GPU against its weight(), and its read rate. Every
+# build compiles it, so nvcc proves each format's device code with no model and no GPU; only a
+# build for a model, where the tests that need a GPU are, runs it.
+add_executable(formats_device_test tests/config/formats_device_test.cu)
+target_include_directories(formats_device_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(formats_device_test PRIVATE GTest::gtest_main)
+
 # effects.hpp's proofs refuse a bad schedule at compile time, with a message that names the
 # violated fact: each of these files must fail to compile with it.
 set(neg ${CMAKE_SOURCE_DIR}/tests/megakernel/neg)
@@ -320,6 +327,7 @@ if(MODEL_GGUF)
   target_link_libraries(weights_test PRIVATE weights gguf_header GTest::gtest_main project_warnings)
   target_compile_definitions(weights_test PRIVATE MODEL_GGUF="${MODEL_GGUF}")
   gtest_discover_tests(weights_test)
+  gtest_discover_tests(formats_device_test)
 endif()
 
 # The megakernel against the reference pass, phase by phase. Needs the model and a GPU, and no
