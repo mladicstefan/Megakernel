@@ -8,9 +8,8 @@ exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
 
 ## Sub-features
 
-- `fwd-greedy`: for `tests/data/prompts/planets/tokens.txt`, the `generated:` line equals
-  `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/greedy.txt`, which is llama.cpp's greedy
-  output.
+- `fwd-greedy`: for `tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/tokens.txt`, the
+  `generated:` line equals `greedy.txt` next to it, which is llama.cpp's greedy output.
 - `fwd-fixtures`: the tests that read stored values (`engine.generates_the_reference_tokens`,
   `forward.*`) are registered only when a set in `tests/data/models/` names the configured
   file's header hash, behind `fixtures.belong_to_the_model`. The configure prints
@@ -38,7 +37,7 @@ exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
 ## How to get to it (user POV)
 
 - Configure with `-DMODEL_GGUF=$PWD/models/Qwen_Qwen3-0.6B-bf16.gguf` and build. Run
-  `<dir>/forward tests/data/prompts/planets/tokens.txt`.
+  `<dir>/forward tests/data/models/Qwen_Qwen3-0.6B-bf16/planets/tokens.txt`.
 - `--generate <n>` sets how many tokens to generate (default 32). `--model <gguf>` loads
   another path; it must be the file the build was configured with.
 - For `--compare`, first run `tools/reference/run.sh`. The dump is then in
@@ -57,21 +56,21 @@ Preconditions:
   `fwd-per-op` as skipped.
 - `S=${TMPDIR:-/tmp}/megakernel-verify/<id>`, `EV=build/verify-evidence/<id>`,
   `R=~/.cache/megakernel/reference/b12200/Qwen_Qwen3-0.6B-bf16/planets`,
-  `P=tests/data/prompts/planets`, `G=tests/data/models/Qwen_Qwen3-0.6B-bf16/planets` and
+  `G=tests/data/models/Qwen_Qwen3-0.6B-bf16/planets` and
   `F=$S/engine-build/forward`.
 
 - **Build.** Run `RUN_ID=<id> $V engine models/Qwen_Qwen3-0.6B-bf16.gguf`, then
   `cmake --build $S/engine-build -j --target forward > $EV/forward.build.log 2>&1`. Expect
   exit 0 and no `warning` in the log. `engine.configure.log` has
   `MODEL_GGUF architecture: 'qwen3'`.
-- **Greedy.** Run `$F $P/tokens.txt > $EV/greedy.stdout; echo exit=$?`. Expect `exit=0`
+- **Greedy.** Run `$F $G/tokens.txt > $EV/greedy.stdout; echo exit=$?`. Expect `exit=0`
   and a `generated:` line whose list equals `$G/greedy.txt`:
   `diff <(sed -n 's/^generated: //p' $EV/greedy.stdout) $G/greedy.txt` prints nothing.
-- **Compare as it runs.** Run `$F --compare $R $P/tokens.txt > $EV/compare.stdout; echo
+- **Compare as it runs.** Run `$F --compare $R $G/tokens.txt > $EV/compare.stdout; echo
   exit=$?`. Expect `exit=0`, 20 table rows, `top-1 agrees at 45 of 45 positions`, and
   `result: within tolerance`. Measured worst values, with the engine's BF16 cache: rel L2
   3.0e-2, 1-cosine 3.7e-4, KL 3.0e-4.
-- **Compare op by op.** Run `$F --compare $R --per-op $P/tokens.txt > $EV/per-op.stdout;
+- **Compare op by op.** Run `$F --compare $R --per-op $G/tokens.txt > $EV/per-op.stdout;
   echo exit=$?`. Expect `exit=0` and `result: within tolerance`. `embd`, `Qcur_rope`,
   `Kcur_rope`, `ffn_inp` and `l_out` are exactly 0. `kqv_out` is the largest at about
   1e-4. Every other row is below 3e-6.
@@ -85,23 +84,23 @@ Preconditions:
   smaller than llama.cpp's own rounding. Never edit the checkout itself for this.
 - **Errors.** Run each of these with `; echo exit=$?`, stderr into `$EV/errors.log`:
   - `$F` gives the usage line and `exit=2`.
-  - `$F --per-op $P/tokens.txt` gives the usage line and `exit=2`: `--per-op` needs
+  - `$F --per-op $G/tokens.txt` gives the usage line and `exit=2`: `--per-op` needs
     `--compare`.
   - `$F /nonexistent.txt` gives `cannot open` and `exit=1`.
   - A file holding `[1, 2, 999999]` gives `the ID at byte 7 is outside the vocabulary of
     151936` and `exit=1`.
-  - `$F --compare /nonexistent $P/tokens.txt` gives `/nonexistent/pos000/embd.bin: cannot
+  - `$F --compare /nonexistent $G/tokens.txt` gives `/nonexistent/pos000/embd.bin: cannot
     read` and `exit=1`.
-  - `$F --model tests/data/toy.gguf $P/tokens.txt` gives the engine's size-mismatch line
+  - `$F --model tests/data/toy.gguf $G/tokens.txt` gives the engine's size-mismatch line
     and `exit=1`.
-  - `$F --generate 5000 $P/tokens.txt` gives `5013 positions are more than the 4096 this
+  - `$F --generate 5000 $G/tokens.txt` gives `5013 positions are more than the 4096 this
     build's KV cache holds` and `exit=1`.
-  - `$F --generate 18446744073709551613 $P/tokens.txt`, with and without `--megakernel`,
+  - `$F --generate 18446744073709551613 $G/tokens.txt`, with and without `--megakernel`,
     gives `18446744073709551615 positions are more than the 4096 this build's KV cache
     holds` and `exit=1`: the count saturates rather than wrapping.
-  - `$F --generate 99999999999999999999999 $P/tokens.txt` (past SIZE_MAX) and `$F
-    --generate '' $P/tokens.txt` give the usage line and `exit=2`.
-- **Memcheck.** Run `compute-sanitizer --tool memcheck $F --generate 3 $P/tokens.txt >
+  - `$F --generate 99999999999999999999999 $G/tokens.txt` (past SIZE_MAX) and `$F
+    --generate '' $G/tokens.txt` give the usage line and `exit=2`.
+- **Memcheck.** Run `compute-sanitizer --tool memcheck $F --generate 3 $G/tokens.txt >
   $EV/memcheck.log 2>&1`. Expect `generated: [25, 362, 8]` and `ERROR SUMMARY: 0 errors`.
   It takes about 15 s.
 - **Toy has no forward pass.** In a run of its own, `RUN_ID=<id2> $V engine
@@ -120,7 +119,9 @@ Preconditions:
 - **A Q8_0 model.** In a run of its own, `RUN_ID=<id3> $V engine
   models/Qwen3-0.6B-Q8_0.gguf`, then build `forward` and `megakernel_test` in
   `$S3/engine-build` as above. Expect `No test fixtures name header hash 0x9ad7d8fbb057aacf`
-  in `engine.configure.log`, no warning in the build, and with a GPU `ctest --test-dir
+  in `engine.configure.log`, then `Tests decode the model's own token IDs:
+  .../generated/model_tokens.txt`, which holds `[0, 10831, 21663, ..., 140811]` (14 of its
+  normal tokens), no warning in the build, and with a GPU `ctest --test-dir
   $S3/engine-build -R '^(megakernel|engine)\.|Watchdog|WeightsTest|VerifiedDevice'` passing.
 - **Proof.** The `.stdout` files, `forward.build.log`, `errors.log`, `memcheck.log` and
   `dequant.txt`.

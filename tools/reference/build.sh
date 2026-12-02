@@ -11,7 +11,9 @@ LLAMA_SHA=c19043f67e52f1f1e00d797246e19643bb2f168e
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/megakernel
 src=$cache/llama.cpp-$LLAMA_TAG
-build=$src/build-ref
+# One build per checkout: a CMake build directory belongs to one source directory, and a shared
+# one would build another worktree's dump.cpp.
+build=$src/build-ref-$(printf '%s' "$here" | sha256sum | cut -c1-12)
 
 if [[ ! -d $src ]]; then
   mkdir -p "$cache"

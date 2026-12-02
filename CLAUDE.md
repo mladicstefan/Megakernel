@@ -75,8 +75,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `apps/forward/main.cpp`: the `forward` CLI, which decodes token IDs with the megakernel
   or the reference pass, checks the first against the second, and the second against a
   llama.cpp dump. `apps/gguf_architecture/main.cpp`: prints a GGUF's
-  `general.architecture`, or with `--header-hash` the header hash that keys test fixtures;
-  CMake runs it at configure time. `apps/gpu_probe/main.cu`: asks the
+  `general.architecture`, with `--header-hash` the header hash that keys test fixtures, or
+  with `--tokens` a prompt of the model's own token IDs; CMake runs it at configure time. `apps/gpu_probe/main.cu`: asks the
   CUDA runtime for the GPU and writes `build_gpu.hpp`; CMake runs it at configure time.
   `apps/cost/main.cpp`: prints the build's floor and prediction for a decode, and checks a
   measurement against them; host code, built with `forward`, run by the perf gate.
@@ -94,14 +94,17 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);
   `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
   a model with a forward pass and a GPU); `smoke_test.cpp`.
-- `tests/data/`: `toy.gguf` (384 bytes, the main fixture), `make_test_gguf.py`, and a uv
-  venv with gguf-py (`tests/data/.venv/bin/python -I`). `prompts/<id>/`: the prompts every
-  model decodes. `models/<name>/`: what one model file is expected to produce, keyed by its
-  header hash in `header_hash.txt` (`models/README.md`). A model with no set still gets
-  every test that needs no stored value; no test's source or `CMakeLists.txt` holds one.
+- `tests/data/`: `toy.gguf` (384 bytes, the main fixture), `vocab.gguf` (a vocabulary for
+  `gguf_architecture --tokens`), `make_test_gguf.py`, and a uv venv with gguf-py
+  (`tests/data/.venv/bin/python -I`). `prompts/<id>/prompt.txt`: the text every model
+  decodes. `models/<name>/`: what one model file is expected to produce, its token IDs for
+  each prompt included, keyed by its header hash in `header_hash.txt` (`models/README.md`).
+  A model with no set still gets every test that needs no stored value, decoding 14 of its
+  own normal tokens; no test's source or `CMakeLists.txt` holds a stored value.
 - `models/`: real models, gitignored, may be missing. Tests that need one skip.
 - `build/generated/`: headers gguf2hpp writes (`toy.hpp`, `qwen.hpp` if the model exists,
-  `model.hpp` for the engine), and `build_gpu.hpp`, which `gpu_probe` writes.
+  `model.hpp` for the engine), `build_gpu.hpp`, which `gpu_probe` writes, and
+  `model_tokens.txt`, the prompt a model with no fixture set decodes.
 - `.claude/skills/verify-megakernel/`: the project's verification skill.
 
 ## Build and test

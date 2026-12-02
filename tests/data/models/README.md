@@ -19,18 +19,24 @@ A set is `tests/data/models/<name>/`, where `<name>` is the GGUF's file name wit
   for `embd`, `result_norm` and `result_output`), position, shape in ggml order (ne0 first),
   dtype, file and sha256, plus the run settings (tag, threads, KV types, flash attention).
   It has no tensor data.
+- `<prompt-id>/tokens.txt`: llama.cpp's tokenizer output for the prompt, from
+  `llama-tokenize -m <file.gguf> -p "$(<prompt.txt)" --ids --log-disable` at llama.cpp
+  `b12200`. The IDs are the model's: another tokenizer gives others for the same text.
 - `<prompt-id>/greedy.txt`: the 32 token IDs that `llama-simple -n 32` generates greedily
   after the prompt, re-tokenized from its text output.
 
-The prompts are shared by every model, in `tests/data/prompts/<prompt-id>/`:
+The tests that need no stored value decode the set's `planets/tokens.txt`. A model with no set
+has no tokenizer in this build, so they decode 14 of its normal tokens instead (spread over its
+vocabulary, none a control or unused token), which `gguf_architecture --tokens <file.gguf>`
+picks and the configure writes to `build/generated/model_tokens.txt`.
 
-- `prompt.txt`: the raw prompt, with no chat template and no trailing newline. Qwen3's
-  `tokenizer.ggml.add_bos_token` is false, so there is no BOS either.
-- `tokens.txt`: llama.cpp's tokenizer output for the prompt, from
-  `llama-tokenize -m Qwen_Qwen3-0.6B-bf16.gguf -p "$(<prompt.txt)" --ids --log-disable`
-  at llama.cpp `b12200`. The tests that need no stored value decode these IDs too.
+The prompts' text is shared by every model, in `tests/data/prompts/<prompt-id>/prompt.txt`:
+the raw prompt, with no chat template and no trailing newline. Qwen3's
+`tokenizer.ggml.add_bos_token` is false, so there is no BOS either.
 
 `MODEL=<file.gguf> tools/reference/run.sh <prompt-id>` regenerates the full dump in
 `~/.cache/megakernel/reference/<tag>/<name>/<prompt-id>/` and checks it against these files.
-`--update` rewrites `tokens.txt`, `manifest.json` and `greedy.txt`, and creates the set for a
-new model; then write its `header_hash.txt`.
+`--update` rewrites the set's `tokens.txt`, `manifest.json` and `greedy.txt`, and creates the set
+for a new model; then write its `header_hash.txt`. `ref-dump` records the llama.cpp nodes that
+`tools/reference/dump.cpp` lists for the file's architecture, and refuses any other
+architecture by name: a new one is one entry in its `architectures`.
