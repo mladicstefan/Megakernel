@@ -17,13 +17,15 @@ struct NoBlock {
 };
 static_assert(!WeightFormat<NoBlock>);
 
-// The registry: BF16, Q8_0 and Q4_K are registered by their headers, Q3_K by nobody.
+// The registry: BF16, Q8_0, Q4_K and Q5_K are registered by their headers, Q3_K by nobody.
 static_assert(HasFormat<DType::BF16>);
 static_assert(std::is_same_v<FormatOf<DType::BF16>, BF16>);
 static_assert(HasFormat<DType::Q8_0>);
 static_assert(std::is_same_v<FormatOf<DType::Q8_0>, Q8_0>);
 static_assert(HasFormat<DType::Q4_K>);
 static_assert(std::is_same_v<FormatOf<DType::Q4_K>, Q4_K>);
+static_assert(HasFormat<DType::Q5_K>);
+static_assert(std::is_same_v<FormatOf<DType::Q5_K>, Q5_K>);
 static_assert(!HasFormat<DType::Q3_K>);
 static_assert(std::is_same_v<FormatOf<DType::Q3_K>, NoFormat<DType::Q3_K>>);
 static_assert(!WeightFormat<FormatOf<DType::Q3_K>>);
@@ -203,6 +205,53 @@ TEST(Q4_KFormat, AWeightIsItsSubBlocksScaleTimesItsQuantLessItsMin) {
     EXPECT_EQ(Q4_K::weight(row, 255), 110.5f); // 0.5 * 63 * 4 - 0.25 * 62: a block's last
     EXPECT_EQ(Q4_K::weight(row, 256), -944.0f); // -2 * 63 * 7 - 62: the next block's first
     EXPECT_EQ(Q4_K::weight(row, 511), -24.0f);  // -2 * 1 * 11 - 2
+}
+
+// Qwen3.5-9B's attn_qkv.weight in Q5_K: 8,192 rows of 4,096 weights, 16 blocks of 176 bytes.
+TEST(Matrix, AQ5_KMatrixIsRowsOf176ByteBlocks) {
+    using Qkv = Matrix<Q5_K, 8192, 4096>;
+    EXPECT_TRUE(Qkv::whole_blocks());
+    EXPECT_EQ(Qkv::row_blocks, 16u);
+    EXPECT_EQ(Qkv::row_bytes, 2816u);
+    EXPECT_TRUE(Qkv::holds(tensor(DType::Q5_K, 4096, 8192, 23068672)));
+    EXPECT_FALSE(Qkv::holds(tensor(DType::Q5_K, 4096, 8192, 23068671)));
+    EXPECT_FALSE(Qkv::holds(tensor(DType::Q4_K, 4096, 8192, 23068672)));
+    EXPECT_FALSE((Matrix<Q5_K, 2, 384>::whole_blocks())); // a block and a half
+    // Q5_K reads its halves as halves, so a row of one 176-byte block needs 2-byte alignment.
+    using OneBlock = Matrix<Q5_K, 3, 256>;
+    EXPECT_TRUE(rows_aligned<OneBlock>(32));
+    EXPECT_TRUE(rows_aligned<OneBlock>(2));
+    EXPECT_FALSE(rows_aligned<OneBlock>(1));
+}
+
+// Weight j of a Q5_K block is Q4_K's with a 5-bit q: the nibble Q4_K reads, plus 16 when bit
+// j / 32 of high-bit byte j % 32 is set.
+TEST(Q5_KFormat, AWeightsQuantHasAFifthBitInItsOwnPlane) {
+    Q5_K::Block row[2]{};
+    for (unsigned b = 0; b < 2; ++b) {
+        row[b].d    = k4_blocks[b].d;
+        row[b].dmin = k4_blocks[b].dmin;
+        pack_k4_scales(row[b].scales, k4_blocks[b].sc, k4_blocks[b].m);
+        for (unsigned j = 0; j < 256; ++j) {
+            const unsigned q = k_quant(b, j, 32);
+            row[b].qs[j / 64 * 32 + j % 32] |= static_cast<std::uint8_t>(q % 16 << (j / 32 % 2 * 4));
+            row[b].qh[j % 32] |= static_cast<std::uint8_t>(q / 16 << (j / 32));
+        }
+    }
+    for (unsigned i = 0; i < 512; ++i) {
+        const KBlockSpec& s = k4_blocks[i / 256];
+        const unsigned    j = i % 256;
+        const float       want =
+            s.d_value * static_cast<float>(s.sc[j / 32] * k_quant(i / 256, j, 32)) -
+            s.dmin_value * static_cast<float>(s.m[j / 32]);
+        EXPECT_EQ(Q5_K::weight(row, i), want) << "weight " << i;
+    }
+    // By hand, as d * scale * q - dmin * min.
+    EXPECT_EQ(Q5_K::weight(row, 31), 5.0f);    // 0.5 * 1 * 11 - 0.25 * 2: no high bit
+    EXPECT_EQ(Q5_K::weight(row, 33), 90.0f);   // 0.5 * 10 * 18 - 0: high bit 1 of byte 1
+    EXPECT_EQ(Q5_K::weight(row, 129), 506.5f); // 0.5 * 33 * 31 - 0.25 * 20: the largest q
+    EXPECT_EQ(Q5_K::weight(row, 255), 614.5f); // 0.5 * 63 * 20 - 0.25 * 62: high bit 7
+    EXPECT_EQ(Q5_K::weight(row, 256), -2960.0f); // -2 * 63 * 23 - 62: the next block's first
 }
 
 // A layer table of one kind of matrix, as model.hpp's.

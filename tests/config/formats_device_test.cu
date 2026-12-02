@@ -91,7 +91,7 @@ std::vector<typename F::Block> random_rows(unsigned rows, std::uint32_t seed) {
 
 template <class F>
 struct FormatOnDevice : testing::Test {};
-using Formats = testing::Types<BF16, Q8_0, Q4_K>;
+using Formats = testing::Types<BF16, Q8_0, Q4_K, Q5_K>;
 TYPED_TEST_SUITE(FormatOnDevice, Formats);
 
 // dot's products are weight()'s: with a one-hot vector it returns weight k bit for bit, at
