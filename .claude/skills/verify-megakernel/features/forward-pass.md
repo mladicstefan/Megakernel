@@ -143,7 +143,9 @@ Preconditions:
   cannot build the wrong pass: `qwen3.hpp` has a `static_assert` on the architecture.
 - The ctest entries are added only when the dump exists at configure time. After creating
   the dump, rerun `cmake`.
-- A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`). BF16
+- A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`), layer
+  by layer: layers whose matrices' dtypes differ are of different kinds, and the pass reads
+  each layer through its own. BF16
   and Q8_0 are the formats, listed in `src/config/formats.hpp`. A model with a matrix in
   another dtype, or whose norm weights are not F32, fails a `static_assert`, and every
   message names its tensor. A matrix in another dtype stops at `no weight format is

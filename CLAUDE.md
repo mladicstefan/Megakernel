@@ -25,7 +25,10 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/config/`: `config.hpp` (the configuration types every kernel is a template over,
   `EngineConfig<Model, Gpu>`), `build.hpp` (`BuildModel` and `BuildConfig`, what this build
   names; only a build with a decoder has them), `model_spec.hpp` (`ModelSpec`, what a
-  decoder needs from a model, and `ModelMatrices`, its matrices as typed handles),
+  decoder needs from a model, and `ModelMatrices`, its matrices as typed handles: its layers
+  as `LayerRuns`, runs of consecutive layers of one kind, a kind being a type that names a
+  layer's matrices in the formats its tensors have; `run_lengths` finds the runs and
+  `for_each_layer` visits each layer with its kind),
   `gpu_catalogue.hpp` (GPUs as types: who each is,
   what it holds, the driver's per-SM limits, and its prices, each a `Rate` with its `Source`,
   unmeasured where nobody measured; the rule that matches a driver's name to one),
@@ -40,18 +43,21 @@ Components live in directories under `src/`, executables under `apps/`, and test
   size, the full-warp mask, the static shared memory limit).
 - `src/arch/`: one header per architecture, named for its `general.architecture`, which
   defines the model type, every member read from `model.hpp`, and names it `ArchModel`:
-  `qwen3.hpp` (`Qwen3`).
+  `qwen3.hpp` (`Qwen3`, whose kind of layer is `Qwen3::Block<dtypes>`, each layer's from its
+  own tensors).
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
 - `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step, qwen3 only),
   `schedule.hpp` (the row split, the capacity proofs the kernel asserts and the range of
   blocks per SM a GPU type allows, as constexpr functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
-  minimum; a launch's barriers, shared memory, state bytes and traffic, derived from the
-  effects), `phases.hpp` (the megakernel's buffers, its phases' effects and matrices and a
-  decode step's schedule: the one description of what each phase touches; `megakernel.cu`
-  defines what each runs; and `Grid`, the configuration's preferred blocks per SM moved into
-  the range that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,
+  minimum; a launch's barriers, a block's threads, shared memory, state bytes and traffic,
+  derived from the effects), `phases.hpp` (the megakernel's buffers, its phases' effects,
+  matrices and threads, and a decode step's schedule, one run of a kind's layer for each run
+  of the model: the one description of what each phase touches; `megakernel.cu` defines what
+  each runs, out of line per kind when a model has more than one; and `Grid`, the threads
+  every phase accepts and the configuration's preferred blocks per SM moved into the range
+  that fits), `cost.hpp` (a step's floor, its prediction under the GPU's prices,
   and merge dominance; the kernel includes none of it).
 - `src/reference/`: `forward.{hpp,cu}` (the reference forward pass the megakernel is
   checked against), `compare.hpp`.
@@ -73,8 +79,8 @@ Components live in directories under `src/`, executables under `apps/`, and test
   `megakernel/schedule_test.cpp`, `megakernel/effects_test.cpp`,
   `megakernel/phases_test.cpp`, `megakernel/cost_test.cpp`, `config/model_spec_test.cpp`,
   `config/gpu_catalogue_test.cpp` and `config/weight_format_test.cpp` (one binary,
-  `host_test`); `megakernel/neg/*.cpp` (schedules and grids that must fail to compile, each
-  with the message ctest's `effects.*` and `grid.*` tests match);
+  `host_test`); `megakernel/neg/*.cpp` (schedules, block sizes and grids that must fail to
+  compile, each with the message ctest's `effects.*` and `grid.*` tests match);
   `weights/weights_test.cpp` (needs `MODEL_GGUF` and a GPU);
   `megakernel/watchdog_test.cpp` (binary `megakernel_test`: 10,000 megakernel steps, needs
   a model with a forward pass and a GPU); `smoke_test.cpp`.

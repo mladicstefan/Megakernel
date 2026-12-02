@@ -39,7 +39,7 @@ model. It is the starting text for the engine's headers.
 | `Rd<B,P>`, `Wr<B,P>`, `Up<B,P>` | one access: a read, a write, or an update in place | feature 1 |
 | `Op` | concept: `using effects = Effects<...>` and `traffic(At) -> Traffic` | features 1, 9 |
 | `Seq<...>`, `Barrier` | a block kind's ops; a `Barrier` marks a hand-written cut | feature 1 |
-| `Run<B, first, n>`, `Layers<BlockAt, N>` | n consecutive layers of one block kind; the layers grouped into runs | feature 10 |
+| `LayerRun<Kind, first, n>`, `LayerRuns<...>` | n consecutive layers of one block kind; the layers grouped into runs (`run_lengths`, `RunsOf`) | feature 10 |
 | `WeightFormat`, `FormatOf<DType>` | concept (`block_weights`, `block_bytes`, `dot`) and the registry; an unregistered dtype fails and names itself | feature 7 |
 | `CostModel`, `Rate{value, Source}` | a GPU's prices, each with where it came from | feature 13 |
 
@@ -224,12 +224,16 @@ and at that rate the step would take about 10.1 ms (estimate).
   recomputed from llama.cpp's quantization rule. BF16 wraps today's `RowDot8`. A new format is one
   header (a struct and a `FormatOf` specialization) and a layout test against gguf-py.
 - **Block kinds.** An architecture header in `src/arch/` defines block-kind templates over
-  formats, and `Select<L>` picks layer L's kind from the tensors it has. The 9B gives 24
-  delta-net and 8 attention layers in 6 signatures (read from the file's header by the
-  prototype). The 0.6B is one kind in one run of 28.
+  formats, and `BlockAt<L>` picks layer L's kind from its own tensors (`Qwen3::Block<dtypes>`,
+  the seven matrices' dtypes); `run_lengths` groups equal neighbours into the model's `Runs`.
+  The 9B gives 24 delta-net and 8 attention layers in 6 signatures (read from the file's header
+  by the prototype). The 0.6B is one kind in one run of 28. The megakernel runs a one-kind
+  model's layer inline (the SASS is unchanged) and each kind's layer out of line, one copy per
+  kind, when there are more (ptxas, 3 kinds in 4 runs: 8,976 instructions and 86 registers
+  against 15,160 and 110 inline).
 - **Threads.** Each op declares an exact thread count or "any". The grid takes the one value that
-  every op accepts, and a conflict is a compile error that names both ops. Today the value is
-  attention's `n_head / n_head_kv * head_dim` (`src/config/config.hpp:63`).
+  every op of every kind accepts, and a conflict is a compile error that names both ops
+  (`BlockThreads`). For qwen3 both attention phases state `n_head / n_head_kv * head_dim`.
 - **An architecture is one header.** CMake builds a decoder when `src/arch/${MODEL_ARCH}.hpp`
   exists, for the type that header names `ArchModel`, and only after the name passes
   `^[a-z0-9_]+$`. What stays per architecture is its op graph, which a GGUF does not hold.
@@ -260,7 +264,7 @@ One branch, commit and pull request per feature, stacked in this order; 1 and 2 
 | 7 | Formats: BF16 as a `WeightFormat`, typed tensor handles (ARCHITECTURE step 5) | gate |
 | 8 | Q8_0 end to end with reference dequantization; a Q8_0 Qwen3-0.6B decodes with **no source edit** | the first proof of model-agnosticism |
 | 9 | Ops split only where a second user needs them (`MatVec<F>`, `NormLoad`); `Step` stays the context and gains the declared-buffer check; inline fold | gate |
-| 10 | Runs, block kinds from the file, the threads rule. `__noinline__` only with more than one kind | gate |
+| 10 | **Done, GPU checks owed.** Runs, block kinds from the file, the threads rule. `__noinline__` only with more than one kind. One-kind SASS unchanged (BF16 and Q8_0). **Owed:** the gate, and a crafted model of 3 kinds in 4 runs against the reference pass | gate |
 | 11 | Q4_K, Q5_K, Q6_K, one pull request each; a Qwen3-0.6B Q4_K_M exercises mixed runs | per-format read rate measured |
 | 12 | **Done.** Architecture by header presence | configure tests |
 | 13 | **Done in part.** Prices with their source on GPU types (`Rate`, `CostModel`; unmeasured on `Rtx5070` and `DetectedGpu`); traffic per op from the effects and the matrix handles (`fusion::traffic`); the floor, `predict` and merge dominance in `src/megakernel/cost.hpp`; the `cost` tool, which the gate runs. **Owed:** the gate's first run on the GPU; the barrier-per-op differential build, which compares a build with itself until phases split into ops; per-format read rates (feature 11) | measured <= predicted + residual |

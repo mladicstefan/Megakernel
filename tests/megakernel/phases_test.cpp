@@ -1,24 +1,38 @@
-#include "config/format_bf16.hpp"
+#include "config/formats.hpp"
 #include "megakernel/cost.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
 
 #include <cstdint>
 #include <tuple>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 
 // The megakernel's declarations for Qwen3-0.6B and Qwen3-4B on the RTX 4070 Ti SUPER: what a
 // step holds and waits for, derived from them, the grid it runs on, and the proofs on its layer
-// and on layers changed to break one.
+// and on layers changed to break one; then for Qwen3-0.6B's shape in three kinds of layer.
 namespace {
 using mk::fusion::Hazard;
 
 struct Layer {
     mk::Tensor q;
 };
-// A qwen3 model's numbers, and its matrices in BF16. The declarations read no tensor.
-template <std::uint32_t Layers, std::uint32_t Embd, std::uint32_t Ff, std::uint32_t Heads>
+// A kind of layer of a qwen3 model of these widths: its matrices in format F, down in FDown.
+template <std::uint32_t Embd, std::uint32_t Ff, std::uint32_t Heads, class F, class FDown = F>
+struct Kind {
+    using Q    = mk::Matrix<F, Heads * 128, Embd>;
+    using K    = mk::Matrix<F, 8 * 128, Embd>;
+    using V    = K;
+    using O    = mk::Matrix<F, Embd, Heads * 128>;
+    using Gate = mk::Matrix<F, Ff, Embd>;
+    using Up   = Gate;
+    using Down = mk::Matrix<FDown, Embd, Ff>;
+};
+// A qwen3 model's numbers and its matrices, by default every layer of one kind in BF16. The
+// declarations read no tensor.
+template <std::uint32_t Layers, std::uint32_t Embd, std::uint32_t Ff, std::uint32_t Heads,
+          class Rs = mk::LayerRuns<mk::LayerRun<Kind<Embd, Ff, Heads, mk::BF16>, 0, Layers>>>
 struct Qwen3Shape {
     static constexpr std::uint32_t n_layer = Layers, n_embd = Embd, n_ff = Ff, n_head = Heads,
                                    n_head_kv = 8, head_dim = 128, n_vocab = 151936,
@@ -27,22 +41,18 @@ struct Qwen3Shape {
     static constexpr mk::Tensor token_embd{}, output_norm{}, output{};
     static constexpr Layer      layers[Layers]{};
     using Output = mk::Matrix<mk::BF16, n_vocab, Embd>;
-    using Q      =mk::Matrix<mk::BF16, Heads * head_dim, Embd>;
-    using K      = mk::Matrix<mk::BF16, n_head_kv * head_dim, Embd>;
-    using V      = K;
-    using O      = mk::Matrix<mk::BF16, Embd, Heads * head_dim>;
-    using Gate   = mk::Matrix<mk::BF16, Ff, Embd>;
-    using Up     = Gate;
-    using Down   = mk::Matrix<mk::BF16, Embd, Ff>;
+    using Runs   = Rs;
 };
 using Gpu    = mk::Rtx4070TiSuper;
 using Qwen06 = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16>, Gpu>;
 using Qwen4B = mk::EngineConfig<Qwen3Shape<36, 2560, 9728, 32>, Gpu>;
+using Bf16   = Kind<1024, 3072, 16, mk::BF16>; // Qwen06's one kind
 
 // The perf gate's numbers: ptxas gives the kernel 23,008 bytes of shared memory on the build's
-// grid, 2 blocks per SM, and a step waits at 170 barriers.
+// grid of 256 threads a block, 2 blocks per SM, and a step waits at 170 barriers.
 static_assert(mk::fusion::shared_bytes(mk::StepOps<Qwen06>{}, mk::shape_of<Qwen06>) == 23008);
 static_assert(mk::fusion::barriers(mk::StepOps<Qwen06>{}) == 170);
+static_assert(mk::Grid<Qwen06>::threads == 256);
 
 // Qwen3-0.6B's shared memory with blocks_per_sm blocks on each SM. More blocks give a KV head
 // more members, and the merge two more values per member.
@@ -89,11 +99,24 @@ TEST(Grid, MovesThePreferenceIntoTheRange) {
     EXPECT_EQ(OnThreeSms::blocks_per_sm, 3u);
 }
 
+TEST(Threads, AreWhatAttentionStatesItNeedsAndEveryOtherPhaseTakesAny) {
+    // One thread per dimension of each query head of a group: 16 / 8 heads of 128 dimensions,
+    // and Qwen3-4B's 32 / 8.
+    EXPECT_EQ(mk::Grid<Qwen06>::threads, 256u);
+    EXPECT_EQ(mk::Grid<Qwen4B>::threads, 512u);
+    using Ops = mk::fusion::Flat<mk::fusion::Once<mk::StepOps<Qwen06>>>::ops;
+    const mk::fusion::BlockSize s = mk::fusion::block_size(Ops{});
+    EXPECT_FALSE(s.conflict);
+    EXPECT_EQ(s.a, 2u); // the attention part, after the embedding and Q, K and V
+    EXPECT_EQ((mk::PhaseOp<mk::QkvPhase, Qwen06, Bf16>::threads), mk::fusion::any_threads);
+    EXPECT_EQ((mk::PhaseOp<mk::AttentionMergePhase, Qwen06, Bf16>::threads), 256u);
+}
+
 TEST(SharedMemory, Qwen4BIsPast48KBEvenAtOneBlockPerSm) {
     // 32 query heads on 8 KV heads of 128 dimensions make 512 threads, and the feed-forward
     // width is 9,728.
-    const std::uint64_t bytes =
-        mk::fusion::shared_bytes(mk::StepOps<Qwen4B>{}, {Gpu::sms, 512 / mk::warp_size});
+    const std::uint64_t bytes = mk::fusion::shared_bytes(
+        mk::StepOps<Qwen4B>{}, {Gpu::sms, mk::Grid<Qwen4B>::threads / mk::warp_size});
     EXPECT_EQ(bytes, 75712u);
     EXPECT_FALSE(mk::fits_static_shared_memory(bytes));
     EXPECT_TRUE(mk::fits_static_shared_memory(qwen_shared_bytes(2)));
@@ -129,7 +152,7 @@ using mk::QkvPhase;
 TEST(Phases, TheLayerHoldsEveryProof) {
     EXPECT_EQ(violation<mk::LayerPhases>().kind, Hazard::None);
     // The generator cuts the layer where LayerPhases does, and no cut has fewer phases.
-    using Ops = mk::LayerOps<Qwen06>;
+    using Ops = mk::LayerOps<Qwen06, Bf16>;
     EXPECT_TRUE(mk::fusion::greedy_cut<Ops>() == mk::fusion::Flat<Ops>::values.written);
     EXPECT_EQ(mk::fusion::min_phases<Ops>(), mk::LayerPhases::count);
 }
@@ -206,23 +229,92 @@ TEST(Cost, QwenOnThe4070TiSuperIsPredictedAboveItsFloor) {
 }
 
 // The layer with a second barrier after it: the same ops, cut once more.
-template <class C>
+template <class C, class B>
 using StepWithExtraBarrier = mk::fusion::Launch<
     mk::fusion::Run<1, std::tuple<mk::PhaseOp<mk::EmbedPhase, C>, mk::fusion::Barrier>>,
-    mk::fusion::Run<C::Model::n_layer,
-                    decltype(std::tuple_cat(mk::LayerOps<C>{}, std::tuple<mk::fusion::Barrier>{}))>,
+    mk::fusion::Run<C::Model::n_layer, decltype(std::tuple_cat(mk::LayerOps<C, B>{},
+                                                               std::tuple<mk::fusion::Barrier>{}))>,
     mk::fusion::Run<1, std::tuple<mk::PhaseOp<mk::LogitsPhase, C>, mk::fusion::Barrier,
                                   mk::PhaseOp<mk::PickPhase, C>>>>;
 
 TEST(Dominance, NoCutOfQwensOpsIsFasterThanTheGenerators) {
     // min_phases proves the layer's cut has the fewest phases of its op order, so the step's
     // barriers are the fewest: two, and the layer's for each layer.
-    using Ops = mk::LayerOps<Qwen06>;
+    using Ops = mk::LayerOps<Qwen06, Bf16>;
     EXPECT_EQ(mk::fusion::barriers(mk::StepOps<Qwen06>{}),
               2 + Qwen06::Model::n_layer * mk::fusion::min_phases<Ops>());
     // And another cut of the same ops reads the same bytes: dominance makes it no faster.
-    using Extra = StepWithExtraBarrier<Qwen06>;
+    using Extra = StepWithExtraBarrier<Qwen06, Bf16>;
     EXPECT_TRUE((mk::no_slower<mk::StepOps<Qwen06>, Extra>(mk::shape_of<Qwen06>, kGatePos)));
     EXPECT_FALSE((mk::no_slower<Extra, mk::StepOps<Qwen06>>(mk::shape_of<Qwen06>, kGatePos)));
+}
+
+// Qwen3-0.6B's shape in three kinds of layer, in four runs: 10 in BF16, one in Q8_0, 5 with
+// only down in Q8_0, then 12 in BF16 again.
+using Q8     = Kind<1024, 3072, 16, mk::Q8_0>;
+using Q8Down = Kind<1024, 3072, 16, mk::BF16, mk::Q8_0>;
+using MixedRuns = mk::LayerRuns<mk::LayerRun<Bf16, 0, 10>, mk::LayerRun<Q8, 10, 1>,
+                                mk::LayerRun<Q8Down, 11, 5>, mk::LayerRun<Bf16, 16, 12>>;
+using Mixed06   = mk::EngineConfig<Qwen3Shape<28, 1024, 3072, 16, MixedRuns>, Gpu>;
+static_assert(mk::holds_layers(MixedRuns{}, 28));
+static_assert(mk::every_kind_has_matrices<Mixed06::Model>(MixedRuns{}));
+
+TEST(Kinds, AStepRunsEachRunsKindForItsLayers) {
+    using Step = mk::StepOps<Mixed06>;
+    // The embedding's run, one for each of the model's, each its kind's layer, then the logits'.
+    using Embed  = std::tuple<mk::PhaseOp<mk::EmbedPhase, Mixed06>, mk::fusion::Barrier>;
+    using Logits = std::tuple<mk::PhaseOp<mk::LogitsPhase, Mixed06>, mk::fusion::Barrier,
+                              mk::PhaseOp<mk::PickPhase, Mixed06>>;
+    using mk::fusion::Run;
+    EXPECT_TRUE((std::is_same_v<
+                 Step, mk::fusion::Launch<Run<1, Embed>, Run<10, mk::LayerOps<Mixed06, Bf16>>,
+                                          Run<1, mk::LayerOps<Mixed06, Q8>>,
+                                          Run<5, mk::LayerOps<Mixed06, Q8Down>>,
+                                          Run<12, mk::LayerOps<Mixed06, Bf16>>, Run<1, Logits>>>));
+    // Each layer waits at its six barriers whatever its kind: 2 + 6 * 28.
+    EXPECT_EQ(mk::fusion::barriers(Step{}), 170u);
+    // K and V of every layer: the cache does not depend on the formats.
+    EXPECT_EQ(mk::fusion::state_bytes_per_position(Step{}), 114688u);
+}
+
+// Of kind B's layer, the generator finds LayerPhases' cut, and no cut has fewer phases.
+template <class B>
+void expect_cut_as_written() {
+    using Ops = mk::LayerOps<Mixed06, B>;
+    EXPECT_TRUE(mk::fusion::greedy_cut<Ops>() == mk::fusion::Flat<Ops>::values.written);
+    EXPECT_EQ(mk::fusion::min_phases<Ops>(), mk::LayerPhases::count);
+}
+
+TEST(Kinds, EveryKindsLayerIsProvenOnce) {
+    // The step's distinct schedules once: the embedding, each kind's layer (Bf16 once, though
+    // two runs have it), the logits and the pick.
+    using Once = mk::fusion::Once<mk::StepOps<Mixed06>>;
+    EXPECT_EQ(mk::fusion::ops_of<Once>, 1u + 3 * 6 + 2);
+    EXPECT_EQ(mk::fusion::first_violation<Once>().kind, Hazard::None);
+    EXPECT_TRUE(mk::fusion::DistinctIds<Once>::ok);
+    expect_cut_as_written<Bf16>();
+    expect_cut_as_written<Q8>();
+    expect_cut_as_written<Q8Down>();
+}
+
+TEST(Kinds, SharedMemoryAndThreadsAreTheMostAnyKindNeedsNotASum) {
+    // Every kind uses the same shared buffers: the one-kind step's bytes, and its threads.
+    EXPECT_EQ(mk::Grid<Mixed06>::threads, 256u);
+    EXPECT_EQ(mk::fusion::shared_bytes(mk::StepOps<Mixed06>{}, mk::shape_of<Mixed06>), 23008u);
+    EXPECT_EQ(mk::Grid<Mixed06>::range.highest, mk::Grid<Qwen06>::range.highest);
+}
+
+TEST(Kinds, EachRunStreamsItsKindsMatrices) {
+    const mk::fusion::Traffic t =
+        mk::fusion::traffic(mk::StepOps<Mixed06>{}, mk::shape_of<Mixed06>, kGatePos);
+    // A layer's weights: Q and O 2,048 x 1,024, K and V 1,024 x 1,024, gate and up 3,072 x
+    // 1,024, down 1,024 x 3,072. BF16 is 2 bytes a weight; Q8_0 34 bytes for 32.
+    constexpr std::uint64_t attn = 2 * 2048 * 1024 + 2 * 1024 * 1024, ffn = 2 * 3072 * 1024,
+                            down = 1024 * 3072;
+    constexpr std::uint64_t bf16    = 2 * (attn + ffn + down);
+    constexpr std::uint64_t q8      = (attn + ffn + down) / 32 * 34;
+    constexpr std::uint64_t q8_down = 2 * (attn + ffn) + down / 32 * 34;
+    EXPECT_EQ(t.weights, 22 * bf16 + q8 + 5 * q8_down + 2 * 151936u * 1024);
+    EXPECT_EQ(t.state, kGatePos * 114688);
 }
 } // namespace

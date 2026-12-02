@@ -115,7 +115,9 @@ struct KvCache {
         2 * std::uint64_t{kKvPerPos<C>} * sizeof(typename C::Kv::Bits);
 };
 
-// Shared memory, one __shared__ array each, in the order the kernel declares them.
+// Shared memory, one __shared__ array each, in the order the kernel declares them. Each is a
+// type of the configuration, not of a layer's kind, and so is each array: every kind's layer
+// uses the same ones, and a step's shared memory is the most any kind needs, not a sum.
 template <MegakernelConfig C>
 struct AttnQ { // attention's query heads of a group, normed and rotated
     static constexpr fusion::Scope scope = fusion::Scope::Block;
@@ -206,7 +208,9 @@ using Fill = fusion::Wr<B, fusion::PerBlock>;
 
 // A phase is a type: what every block does between two barriers. effects says what it
 // touches, and how the grid splits each buffer, for configuration C; weights, the bytes of the
-// matrices whose rows its warps split, each streamed once a step. megakernel.cu's
+// matrices whose rows its warps split, each streamed once a step, read from Ms, the layer's
+// kind or, for a phase outside the layers, the model. A phase that needs a block of exactly n
+// threads states threads = n; one that states none runs on any. megakernel.cu's
 // run(phase, step) does the work.
 
 // Q, K and V of the normed residual stream.
@@ -218,9 +222,9 @@ struct QkvPhase {
                                     fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
                                     fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>,
                                     Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
-    template <MegakernelConfig C>
+    template <class Ms>
     static constexpr std::uint64_t weights =
-        fusion::matrix_bytes<typename C::Model::Q, typename C::Model::K, typename C::Model::V>;
+        fusion::matrix_bytes<typename Ms::Q, typename Ms::K, typename Ms::V>;
 };
 
 // Every block sums its part of the softmax of one KV head's query heads.
@@ -235,8 +239,11 @@ struct AttentionPartPhase {
                                     Fill<buf::AttnQ<C>>, Fill<buf::AttnK<C>>, Fill<buf::AttnV<C>>,
                                     Fill<buf::WarpMax<C>>, Fill<buf::WarpSum<C>>,
                                     Fill<buf::WarpAcc<C>>, Fill<buf::Scratch>>;
-    template <MegakernelConfig C>
+    template <class Ms>
     static constexpr std::uint64_t weights = 0;
+    // It merges its warps with one thread per dimension of each query head of the group.
+    template <MegakernelConfig C>
+    static constexpr unsigned threads = kGroup<C> * C::Model::head_dim;
 };
 
 // One block per KV head merges the parts into kqv_out.
@@ -246,8 +253,11 @@ struct AttentionMergePhase {
     using effects = fusion::Effects<fusion::Rd<buf::Partials, fusion::Units<C::Model::n_head_kv>>,
                                     fusion::Wr<buf::KqvOut<C>, fusion::Units<C::Model::n_head_kv>>,
                                     Fill<buf::MergeMax<C>>, Fill<buf::MergeSum<C>>>;
-    template <MegakernelConfig C>
+    template <class Ms>
     static constexpr std::uint64_t weights = 0;
+    // One thread per dimension of each query head of the group.
+    template <MegakernelConfig C>
+    static constexpr unsigned threads = kGroup<C> * C::Model::head_dim;
 };
 
 // The output projection, added to the residual stream.
@@ -258,8 +268,8 @@ struct OutputPhase {
                                     fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
                                     fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
                                     Fill<buf::Xs<C>>>;
-    template <MegakernelConfig C>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename C::Model::O>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::O>;
 };
 
 // Gate and up of the normed stream, through SwiGLU. A warp does both rows.
@@ -268,9 +278,9 @@ struct FfnPhase {
     using effects = fusion::Effects<fusion::Rd<buf::FfnInp<C>>,
                                     fusion::Wr<buf::FfnSwiglu<C>, fusion::Rows<C::Model::n_ff>>,
                                     Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
-    template <MegakernelConfig C>
+    template <class Ms>
     static constexpr std::uint64_t weights =
-        fusion::matrix_bytes<typename C::Model::Gate, typename C::Model::Up>;
+        fusion::matrix_bytes<typename Ms::Gate, typename Ms::Up>;
 };
 
 // Down, added to the residual stream.
@@ -281,8 +291,8 @@ struct DownPhase {
                                     fusion::Rd<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
                                     fusion::Wr<buf::LayerOut<C>, fusion::Rows<C::Model::n_embd>>,
                                     Fill<buf::Xs<C>>>;
-    template <MegakernelConfig C>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename C::Model::Down>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::Down>;
 };
 
 // The phases before and after the layers, which the kernel runs inline. The embedding row, by
@@ -292,7 +302,7 @@ struct EmbedPhase {
     using effects = fusion::Effects<fusion::Wr<buf::Residual<C>, fusion::One>>;
     // shortcut: its one row of the embedding (2 KB for Qwen3-0.6B) is left out, as are the
     // norms' weights; count them when a model's are large enough to matter.
-    template <MegakernelConfig C>
+    template <class Ms>
     static constexpr std::uint64_t weights = 0;
 };
 // The logits of the normed stream, and each block's best one.
@@ -303,15 +313,15 @@ struct LogitsPhase {
                         fusion::Wr<buf::ResultOutput, fusion::Rows<C::Model::n_vocab>>,
                         Fill<buf::WarpLogit>, Fill<buf::WarpToken>,
                         fusion::Wr<buf::Best, fusion::PerBlock>>;
-    template <MegakernelConfig C>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename C::Model::Output>;
+    template <class Ms>
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::Output>;
 };
 // Block 0 picks the step's token from the blocks' best.
 struct PickPhase {
     template <MegakernelConfig C>
     using effects =
         fusion::Effects<fusion::Rd<buf::Best, fusion::One>, fusion::Wr<buf::Token, fusion::One>>;
-    template <MegakernelConfig C>
+    template <class Ms>
     static constexpr std::uint64_t weights = 0;
 };
 
@@ -324,36 +334,47 @@ struct PhaseList {
 using LayerPhases = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
                               FfnPhase, DownPhase>;
 
-// A phase as effects.hpp's proofs take it: its effects for configuration C, and its weights,
-// asked only of a model with matrix handles.
-template <class P, MegakernelConfig C>
+// A phase as effects.hpp's proofs take it: its effects and the threads it needs for
+// configuration C, and the weights of the matrices Ms names, asked only of a model with matrix
+// handles.
+template <class P, MegakernelConfig C, class Ms = typename C::Model>
 struct PhaseOp {
     using effects = typename P::template effects<C>;
+    static constexpr unsigned threads = [] {
+        if constexpr (requires { P::template threads<C>; }) {
+            return P::template threads<C>;
+        } else {
+            return fusion::any_threads;
+        }
+    }();
     static constexpr std::uint64_t weight_bytes() {
-        return P::template weights<C>;
+        return P::template weights<Ms>;
     }
 };
-// A layer's phases as ops, each followed by the barrier the kernel runs after it.
-template <MegakernelConfig C, class... Ps>
-auto layer_ops(PhaseList<Ps...>)
-    -> decltype(std::tuple_cat(std::declval<std::tuple<PhaseOp<Ps, C>, fusion::Barrier>>()...));
-template <MegakernelConfig C, class Phases = LayerPhases>
-using LayerOps = decltype(layer_ops<C>(Phases{}));
+// The phases of a layer of kind B as ops, each followed by the barrier the kernel runs after it.
+template <MegakernelConfig C, class B, class... Ps>
+auto layer_ops(PhaseList<Ps...>) -> decltype(std::tuple_cat(
+    std::declval<std::tuple<PhaseOp<Ps, C, B>, fusion::Barrier>>()...));
+template <MegakernelConfig C, class B, class Phases = LayerPhases>
+using LayerOps = decltype(layer_ops<C, B>(Phases{}));
 
-// A decode step: the embedding and a barrier, every layer, the logits and a barrier, then the
-// pick. A test swaps in other phases for the layer.
-template <MegakernelConfig C, class Phases = LayerPhases>
-using StepOps = fusion::Launch<
+// A decode step: the embedding and a barrier, the model's layers, one run of a kind's layer
+// ops for each of its runs, the logits and a barrier, then the pick. A test swaps in other
+// phases for the layer.
+template <MegakernelConfig C, class Phases, class... Rs>
+auto step_ops(LayerRuns<Rs...>) -> fusion::Launch<
     fusion::Run<1, std::tuple<PhaseOp<EmbedPhase, C>, fusion::Barrier>>,
-    fusion::Run<C::Model::n_layer, LayerOps<C, Phases>>,
+    fusion::Run<Rs::count, LayerOps<C, typename Rs::kind, Phases>>...,
     fusion::Run<1, std::tuple<PhaseOp<LogitsPhase, C>, fusion::Barrier, PhaseOp<PickPhase, C>>>>;
+template <MegakernelConfig C, class Phases = LayerPhases>
+using StepOps = decltype(step_ops<C, Phases>(typename C::Model::Runs{}));
 
-// The megakernel's grid for configuration C: on every SM of its GPU, the blocks per SM C
-// prefers, moved into the range its model allows there. Here, not in config.hpp, because the
-// range counts the shared memory the phases above declare.
+// The megakernel's grid for configuration C: blocks of the threads every phase of every kind
+// accepts and, on every SM of its GPU, the blocks per SM C prefers, moved into the range its
+// model allows there. Here, not in config.hpp, because both come from the phases above.
 template <MegakernelConfig C>
 struct Grid {
-    static constexpr unsigned threads         = C::threads;
+    static constexpr unsigned threads = fusion::BlockThreads<fusion::Once<StepOps<C>>>::value;
     static constexpr unsigned warps_per_block = threads / warp_size;
     static_assert(threads % warp_size == 0, "a block is a whole number of warps");
 

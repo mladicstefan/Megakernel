@@ -17,7 +17,6 @@ constexpr unsigned kHeads     = 16;
 constexpr unsigned kKvHeads   = 8;
 constexpr unsigned kHeadDim   = 128;
 constexpr unsigned kVocab     = 151936;
-constexpr unsigned kGroup     = kHeads / kKvHeads;   // query heads per KV head
 constexpr unsigned kQ         = kHeads * kHeadDim;   // the height of q, the width of o
 constexpr unsigned kKvPerPos  = kKvHeads * kHeadDim; // the height of k and v
 constexpr unsigned kHeights[] = {kQ, kKvPerPos, kEmbd, kFf, kVocab}; // of every matrix
@@ -107,13 +106,6 @@ TEST(AttentionSplit, EachKvHeadHasABlock) {
     EXPECT_TRUE(mk::each_kv_head_has_a_block(kBlocks48, kKvHeads));
     EXPECT_TRUE(mk::each_kv_head_has_a_block(kKvHeads, kKvHeads));
     EXPECT_FALSE(mk::each_kv_head_has_a_block(kKvHeads - 1, kKvHeads));
-}
-
-TEST(AttentionMerge, NeedsOneThreadPerGroupDimension) {
-    EXPECT_TRUE(mk::one_thread_per_group_dimension(kThreads, kGroup, kHeadDim));
-    EXPECT_FALSE(mk::one_thread_per_group_dimension(128, kGroup, kHeadDim));
-    EXPECT_FALSE(mk::one_thread_per_group_dimension(512, kGroup, kHeadDim));
-    EXPECT_TRUE(mk::one_thread_per_group_dimension(512, 4, kHeadDim)); // Qwen3-4B: 32 / 8 heads
 }
 
 // The RTX 4070 Ti SUPER's shared memory, as cudaGetDeviceProperties reports it.

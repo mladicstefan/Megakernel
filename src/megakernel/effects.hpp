@@ -6,13 +6,13 @@
 #include <utility>
 
 // What an op touches, as types (its effects), the proofs that a cut of an op list into phases
-// is valid, and what a launch holds, derived from the same types: its barriers, its shared
-// memory, its state, what it reads. A phase is what every block runs between two grid
-// barriers. The generator that proposes a cut is not trusted: the checker re-proves any cut,
-// written or generated (docs/FUSION.md, section 2, states the theorem). Each proof is a
-// constexpr function that returns a value a host test can inspect; Valid and DistinctIds
-// assert them with one message per violated fact. nvcc compiles this header: C++20 only. No device code calls a proof yet,
-// so none is MK_HOST_DEVICE.
+// is valid, and what a launch holds, derived from the same types: its barriers, a block's
+// threads, its shared memory, its state, what it reads. A phase is what every block runs
+// between two grid barriers. The generator that proposes a cut is not trusted: the checker
+// re-proves any cut, written or generated (docs/FUSION.md, section 2, states the theorem).
+// Each proof is a constexpr function that returns a value a host test can inspect; Valid,
+// DistinctIds and BlockThreads assert them with one message per violated fact. nvcc compiles
+// this header: C++20 only. No device code calls a proof yet, so none is MK_HOST_DEVICE.
 namespace mk::fusion {
 // Where a buffer lives. Grid: device memory every block sees, written and read within a step.
 // State: device memory that outlives the step (the KV cache). Block: shared memory, one copy
@@ -123,6 +123,19 @@ concept Op = requires {
     { O::effects::count } -> std::convertible_to<unsigned>;
     { O::effects::list[0] } -> std::convertible_to<Access>;
 };
+
+// What an op needs of a block: an op whose work splits by thread states
+// `static constexpr unsigned threads`, the count it needs exactly, or any_threads; one that
+// states nothing runs on any count.
+inline constexpr unsigned any_threads = 0;
+template <class O>
+constexpr unsigned threads_of() {
+    if constexpr (requires { O::threads; }) {
+        return O::threads;
+    } else {
+        return any_threads;
+    }
+}
 
 // A schedule is a list of ops in program order, as Seq or any other list template. A phase
 // starts at the first op and after every Barrier.
@@ -380,6 +393,50 @@ struct Valid {
                                      typename BufferAt<typename op<v.b>::effects, v.access>::type>::ok;
 };
 
+// The threads of a block that runs a schedule: count, which ops a and b state (any_threads
+// when none does); in conflict, a states count and b, the first op after it, another.
+struct BlockSize {
+    unsigned count = any_threads;
+    unsigned a = 0, b = 0;
+    bool     conflict = false;
+};
+template <class... Os>
+constexpr BlockSize block_size(std::tuple<Os...>) {
+    const unsigned need[] = {threads_of<Os>()..., any_threads};
+    BlockSize      s{};
+    for (unsigned i = 0; i < sizeof...(Os); ++i) {
+        if (need[i] == any_threads) {
+            continue;
+        }
+        if (s.count == any_threads) {
+            s = {need[i], i, i, false};
+        } else if (need[i] != s.count) {
+            s.b        = i;
+            s.conflict = true;
+            return s;
+        }
+    }
+    return s;
+}
+template <class OpA, class OpB, bool Conflict>
+struct ThreadsAgree {
+    static_assert(!Conflict, "ops OpA and OpB each need a block of another number of threads, and "
+                             "one launch has one block size: change how one of them splits its "
+                             "work among a block's threads");
+    static constexpr bool ok = true;
+};
+// The one number of threads every op of schedule S accepts.
+template <class S>
+struct BlockThreads {
+    using ops                    = typename Flat<S>::ops;
+    static constexpr BlockSize s = block_size(ops{});
+    static_assert(s.count != any_threads,
+                  "no op of the schedule states the threads it needs, so nothing sets a block's");
+    template <unsigned I>
+    using op                       = std::tuple_element_t<I, ops>;
+    static constexpr unsigned value = ThreadsAgree<op<s.a>, op<s.b>, s.conflict>::ok ? s.count : 0;
+};
+
 // H0, identity: the proofs compare buffers by id_of, a hash, so no two buffer types of a
 // schedule may share one. The buffers of S, each once, in first-seen order:
 template <class Seen, class... Bs>
@@ -462,15 +519,21 @@ template <template <class...> class L, class... Items>
 struct AsTuple<L<Items...>> {
     using type = std::tuple<Items...>;
 };
-// The launch's schedules, each once, as one schedule. Valid on it holds for every repetition
-// too when each repeated run ends in a barrier, as megakernel/phases.hpp's layer does: then no
-// phase spans two repetitions.
+// The launch's schedules, each distinct one once in first-seen order, as one schedule. Valid on
+// it holds for every repetition too when each repeated run ends in a barrier, as
+// megakernel/phases.hpp's layer does: then no phase spans two repetitions, and a schedule that
+// runs again later finds every buffer it reads written before, as it did the first time.
+template <class Schedules>
+struct ConcatT;
+template <class... Ss>
+struct ConcatT<std::tuple<Ss...>> {
+    using type = decltype(std::tuple_cat(std::declval<typename AsTuple<Ss>::type>()...));
+};
 template <class L>
 struct OnceT;
 template <class... Runs>
 struct OnceT<Launch<Runs...>> {
-    using type = decltype(std::tuple_cat(
-        std::declval<typename AsTuple<typename Runs::ops>::type>()...));
+    using type = typename ConcatT<typename Unique<std::tuple<>, typename Runs::ops...>::type>::type;
 };
 template <class L>
 using Once = typename OnceT<L>::type;
