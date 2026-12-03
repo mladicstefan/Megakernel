@@ -6,6 +6,7 @@
 #include "megakernel/effects.hpp"
 #include "megakernel/ops/device.hpp"
 #include "megakernel/ops/load.hpp"
+#include "megakernel/ops/matvec.hpp"
 #include "megakernel/ops/rms_norm.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
@@ -85,24 +86,6 @@ __device__ void barrier(MegaSync<C>* sync, unsigned target) {
     __syncthreads();
 }
 
-
-// The row kernel for matrix Mat on the build's GPU: its format's, or one tuned for the pair.
-template <MegakernelConfig C, MatrixHandle Mat>
-using RowKernel = RowKernelOf<typename Mat::Format, typename C::Gpu>;
-
-// store(row, W[row] . xs) for each of this warp's rows of matrix w, read in its format.
-template <MegakernelConfig C, MatrixHandle Mat, class Store>
-__device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store store) {
-    const auto* const row0 = w.row(base, 0);
-    const Rows        mine = my_rows<C>(Mat::rows);
-    for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float y =
-            RowKernel<C, Mat>::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);
-        if (threadIdx.x % warp_size == 0) {
-            store(r, y);
-        }
-    }
-}
 
 // How much of a softmax one block, or one warp, has summed for each query head of a group:
 // the largest score it saw, and the sums of exp(score - max) and of exp(score - max) * V.
