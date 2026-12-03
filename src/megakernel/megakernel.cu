@@ -207,14 +207,6 @@ __device__ void run(AttentionMergePhase, const Step<C, B>& s) {
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(FfnPhase, const Step<C, B>& s) {
-    load_normed<C>(s.in->ffn_inp, f32_at(s.base, s.w->ffn_norm), C::Model::n_embd, s.xs,
-                   s.scratch);
-    swiglu<C>(typename B::Gate{s.w->gate}, typename B::Up{s.w->up}, s.base, s.xs,
-              s.out->ffn_swiglu);
-}
-
-template <MegakernelConfig C, class B>
 __device__ void run(DownPhase, const Step<C, B>& s) {
     load<C>(s.in->ffn_swiglu, C::Model::n_ff, s.xs);
     matvec_add<C>(typename B::Down{s.w->down}, s.base, s.xs, s.in->ffn_inp, s.out->l_out);
