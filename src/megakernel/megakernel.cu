@@ -135,17 +135,59 @@ struct Step {
     float* scratch; // shared memory: one value per warp
 };
 
-// What each phase of phases.hpp does, for the calling thread.
-template <MegakernelConfig C, class B>
-__device__ void run(QkvPhase, const Step<C, B>& s) {
-    using M       = typename C::Model;
-    auto* const a = s.out;
-    load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    matvec<C>(typename B::Q{s.w->q}, s.base, s.xs, a->Qcur);
-    matvec<C>(typename B::K{s.w->k}, s.base, s.xs, a->Kcur);
-    matvec<C>(typename B::V{s.w->v}, s.base, s.xs, a->Vcur);
+// What each operation of phases.hpp does, for the calling thread: its body, in ops/, on the
+// layer's tensors and buffers. Each reads what the step holds only as it starts.
+
+// Matrix W of the layer, as its kind's handle.
+template <class W, MegakernelConfig C, class B>
+__device__ auto matrix(const Step<C, B>& s) {
+    return typename W::template matrix<B>{W::offset(*s.w)};
+}
+// Where a phase reads buffer In: the stream entering the layer, or the trace's field.
+template <template <MegakernelConfig> class In, MegakernelConfig C, class B>
+__device__ const float* source(const Step<C, B>& s) {
+    if constexpr (std::is_same_v<In<C>, buf::Residual<C>>) {
+        return s.x;
+    } else {
+        return In<C>::field(*s.in);
+    }
 }
 
+template <MegakernelConfig C, class B, template <MegakernelConfig> class In, class Norm>
+__device__ void run(RmsNorm<In, Norm>, const Step<C, B>& s) {
+    load_normed<C>(source<In>(s), f32_at(s.base, Norm::offset(*s.w)), kWidth<In<C>>, s.xs,
+                   s.scratch);
+}
+
+template <MegakernelConfig C, class B, template <MegakernelConfig> class In>
+__device__ void run(Load<In>, const Step<C, B>& s) {
+    load<C>(source<In>(s), kWidth<In<C>>, s.xs);
+}
+
+template <MegakernelConfig C, class B, class W, template <MegakernelConfig> class Out>
+__device__ void run(MatVec<W, Out>, const Step<C, B>& s) {
+    matvec<C>(matrix<W>(s), s.base, s.xs, Out<C>::field(*s.out));
+}
+
+template <MegakernelConfig C, class B, class W, template <MegakernelConfig> class Res,
+          template <MegakernelConfig> class Out, template <MegakernelConfig> class... Keep>
+__device__ void run(MatVecAdd<W, Res, Out, Keep...>, const Step<C, B>& s) {
+    matvec_add<C>(matrix<W>(s), s.base, s.xs, source<Res>(s), Keep<C>::field(*s.out)...,
+                  Out<C>::field(*s.out));
+}
+
+template <MegakernelConfig C, class B, class Gate, class Up, template <MegakernelConfig> class Out>
+__device__ void run(SwiGlu<Gate, Up, Out>, const Step<C, B>& s) {
+    swiglu<C>(matrix<Gate>(s), matrix<Up>(s), s.base, s.xs, Out<C>::field(*s.out));
+}
+
+// A phase: its operations, in order.
+template <MegakernelConfig C, class B, class... Os>
+__device__ void run(PhaseOf<Os...>, const Step<C, B>& s) {
+    (run(Os{}, s), ...);
+}
+
+// What a phase whose operations need another order of reads does.
 template <MegakernelConfig C, class B>
 __device__ void run(AttentionPartPhase, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
