@@ -664,8 +664,8 @@ def correctness(m, v, args, seed, bdirs, base_tree, manifest, policy, rdir, llam
     info["bitwise_identical_to_base"] = cands[0] == (d / "base.bin").read_bytes()
     # phase by phase against the candidate's own reference pass (forward's tolerances)
     if v.data["static"][m.key]["sass_identical"]:
-        # forward's fixed tolerances fail the base itself on some draws; the base's machine code
-        # cannot behave differently from the base's
+        # forward's fixed tolerances fail the base itself on some draws, and machine code identical
+        # to the base's cannot behave differently from it
         info["check"] = "skipped: the megakernel's SASS is identical to the base's"
         v.note(f"{m.key}: phase check skipped, the megakernel's SASS is identical to the base's")
     else:
