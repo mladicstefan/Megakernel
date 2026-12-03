@@ -48,5 +48,21 @@ __device__ void logits(const Output& output, const std::byte* base, const float*
         sync->best_token[blockIdx.x] = warp_token[first];
     }
 }
+
+// The step's token, by block 0: the first of the blocks' best logits that no later one exceeds.
+template <MegakernelConfig C, class Best>
+__device__ void pick(Best* sync) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const volatile float*    logit = sync->best_logit;
+        const volatile unsigned* tok   = sync->best_token;
+        unsigned                 first = 0;
+        for (unsigned b = 1; b < Grid<C>::blocks; ++b) {
+            if (logit[b] > logit[first]) {
+                first = b;
+            }
+        }
+        sync->token = tok[first];
+    }
+}
 } // namespace
 } // namespace mk

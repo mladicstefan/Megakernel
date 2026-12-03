@@ -502,17 +502,7 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     }
     barrier<C>(sync, arrived += kBlocks);
 
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const volatile float*    logit = sync->best_logit;
-        const volatile unsigned* tok   = sync->best_token;
-        unsigned                 first = 0;
-        for (unsigned b = 1; b < kBlocks; ++b) {
-            if (logit[b] > logit[first]) {
-                first = b;
-            }
-        }
-        sync->token = tok[first];
-    }
+    pick<C>(sync);
 }
 
 template <class T>
