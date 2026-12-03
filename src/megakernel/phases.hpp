@@ -298,11 +298,11 @@ using Fill = fusion::Wr<B, fusion::PerBlock>;
 struct QkvPhase {
     // Every block norms the whole stream; the grid's warps split each matrix's rows.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>,
+    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>, Fill<buf::Xs<C>>,
+                                    Fill<buf::Scratch>,
                                     fusion::Wr<buf::Qcur<C>, fusion::Rows<kQ<C>>>,
                                     fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
-                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>,
-                                    Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>>;
     template <class Ms>
     static constexpr std::uint64_t weights =
         fusion::matrix_bytes<typename Ms::Q, typename Ms::K, typename Ms::V>;
@@ -345,10 +345,9 @@ struct AttentionMergePhase {
 struct OutputPhase {
     // A warp adds the stream's rows it writes.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::KqvOut<C>>,
+    using effects = fusion::Effects<fusion::Rd<buf::KqvOut<C>>, Fill<buf::Xs<C>>,
                                     fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
-                                    fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
-                                    Fill<buf::Xs<C>>>;
+                                    fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>>;
     template <class Ms>
     static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::O>;
 };
@@ -356,9 +355,9 @@ struct OutputPhase {
 // Gate and up of the normed stream, through SwiGLU. A warp does both rows.
 struct FfnPhase {
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::FfnInp<C>>,
-                                    fusion::Wr<buf::FfnSwiglu<C>, fusion::Rows<C::Model::n_ff>>,
-                                    Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+    using effects = fusion::Effects<fusion::Rd<buf::FfnInp<C>>, Fill<buf::Xs<C>>,
+                                    Fill<buf::Scratch>,
+                                    fusion::Wr<buf::FfnSwiglu<C>, fusion::Rows<C::Model::n_ff>>>;
     template <class Ms>
     static constexpr std::uint64_t weights =
         fusion::matrix_bytes<typename Ms::Gate, typename Ms::Up>;
@@ -368,10 +367,9 @@ struct FfnPhase {
 struct DownPhase {
     // A warp adds the rows of ffn_inp it writes to l_out.
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::FfnSwiglu<C>>,
+    using effects = fusion::Effects<fusion::Rd<buf::FfnSwiglu<C>>, Fill<buf::Xs<C>>,
                                     fusion::Rd<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
-                                    fusion::Wr<buf::LayerOut<C>, fusion::Rows<C::Model::n_embd>>,
-                                    Fill<buf::Xs<C>>>;
+                                    fusion::Wr<buf::LayerOut<C>, fusion::Rows<C::Model::n_embd>>>;
     template <class Ms>
     static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::Down>;
 };
@@ -379,11 +377,11 @@ struct DownPhase {
 // A gated attention (qwen35's): Q, its gate, K and V of the normed stream.
 struct GatedQkvPhase {
     template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>,
+    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>, Fill<buf::Xs<C>>,
+                                    Fill<buf::Scratch>,
                                     fusion::Wr<buf::QG<C>, fusion::Rows<2 * kQ<C>>>,
                                     fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
-                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>,
-                                    Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>>;
     template <class Ms>
     static constexpr std::uint64_t weights =
         fusion::matrix_bytes<typename Ms::Q, typename Ms::K, typename Ms::V>;
@@ -425,14 +423,13 @@ struct GatedAttentionMergePhase {
 struct DeltaInPhase {
     template <MegakernelConfig C>
     using effects =
-        fusion::Effects<fusion::Rd<buf::Residual<C>>,
+        fusion::Effects<fusion::Rd<buf::Residual<C>>, Fill<buf::Xs<C>>, Fill<buf::Scratch>,
                         fusion::Wr<buf::QkvMixed, fusion::Rows<kConvChannels<C>>>,
                         fusion::Wr<buf::ConvOut<C>, fusion::Rows<kConvChannels<C>>>,
                         fusion::Up<buf::ConvState<C>, fusion::Rows<kConvChannels<C>>>,
                         fusion::Wr<buf::Z<C>, fusion::Rows<kValueDim<C>>>,
                         fusion::Wr<buf::Beta<C>, fusion::Rows<C::Model::n_v_heads>>,
-                        fusion::Wr<buf::Decay<C>, fusion::Rows<C::Model::n_v_heads>>,
-                        Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
+                        fusion::Wr<buf::Decay<C>, fusion::Rows<C::Model::n_v_heads>>>;
     template <class Ms>
     static constexpr std::uint64_t weights =
         fusion::matrix_bytes<typename Ms::Qkv, typename Ms::Z, typename Ms::Beta,
@@ -456,9 +453,9 @@ struct DeltaRulePhase {
 struct DeltaOutPhase {
     template <MegakernelConfig C>
     using effects =
-        fusion::Effects<fusion::Rd<buf::CoreOut<C>>, fusion::Rd<buf::Z<C>>,
+        fusion::Effects<fusion::Rd<buf::CoreOut<C>>, fusion::Rd<buf::Z<C>>, Fill<buf::Xs<C>>,
+                        fusion::Wr<buf::GatedNorm, fusion::One>,
                         fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
-                        Fill<buf::Xs<C>>, fusion::Wr<buf::GatedNorm, fusion::One>,
                         fusion::Wr<buf::AttnOut, fusion::Rows<C::Model::n_embd>>,
                         fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>>;
     template <class Ms>
