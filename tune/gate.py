@@ -142,7 +142,8 @@ def judge(args) -> int:
         say("profile (a diagnostic, never decides): " + (
             f"no profile ({prof['error']})" if "error" in prof else
             f"{prof['registers']} registers, {st.get('cand', {}).get('sass_count')} SASS, {prof['shared_bytes']} B shared, "
-            f"{prof['blocks_per_sm']:g} blocks/SM, DRAM {prof['dram_pct']:.1f}% of peak; hottest lines {prof['top']}"))
+            f"{prof['blocks_per_sm']:g} blocks/SM, DRAM {prof['dram_pct']:.1f}% of peak; hottest lines {prof['top']}; "
+            f"report kept: {rdir / 'profile.ncu-repz'}"))
     promoted = "-"
     if verdict == "ACCEPT" and args.promote:
         promoted = promote_checks(work, d["run"], args.model)
