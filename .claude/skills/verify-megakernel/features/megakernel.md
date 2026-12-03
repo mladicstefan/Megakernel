@@ -179,7 +179,11 @@ Preconditions:
   Measured on 2026-11-26, the `sms = 1` case and the `n_ctx = 1u << 20` case as reworded on
   2026-12-01 (each in `megakernel.cu`, compile only).
   `schedule_test` feeds each proof failing numbers, and `phases_test` a made-up model of two
-  kinds of state.
+  kinds of state, and one of Qwen3.5-9B's numbers in its file's 24 runs (`Qwen35.*`: 170
+  barriers, 32,768 bytes a position, 52,690,944 bytes of recurrent state, 88,928 bytes of
+  shared memory at one block per SM). The ctest
+  `effects.refuses_a_reader_of_the_recurrent_state_in_its_update` fails to compile a reader of
+  qwen35's `SsmState` in the phase that rewrites it.
 - **GPU.** Configure with `-DMK_GPU=Rtx5070` and build `engine` and `forward`. Both exit 1
   on this machine with `built for the RTX 5070 (48 SMs), this GPU has 66 SMs`, after the
   `file:` line and before the upload.

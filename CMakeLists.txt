@@ -307,6 +307,13 @@ add_test(NAME effects.refuses_ops_that_need_different_threads COMMAND ${CMAKE_CX
 set_tests_properties(effects.refuses_ops_that_need_different_threads PROPERTIES
   PASS_REGULAR_EXPRESSION
   "ThreadsAgree<Attention, Reduce512, true>.*ops OpA and OpB each need a block of another number of threads")
+# A gated delta net's state is updated in place by rows: a reader of all of it in the same phase
+# fails, naming the state. config.hpp names a BuildGpu, as for host_test.
+add_test(NAME effects.refuses_a_reader_of_the_recurrent_state_in_its_update COMMAND
+  ${CMAKE_CXX_COMPILER} -std=c++20 -fsyntax-only -I${CMAKE_SOURCE_DIR}/src -I${GEN_DIR}
+  -DMK_GPU=${MK_GPU_TYPE} -DMK_N_CTX=${MK_N_CTX} ${neg}/state_reader.cpp)
+set_tests_properties(effects.refuses_a_reader_of_the_recurrent_state_in_its_update PROPERTIES
+  PASS_REGULAR_EXPRESSION "Hazard::Anti, [^\n]*buf::SsmState<.*invalid fusion \\(anti\\)")
 # The megakernel's grid refuses a model and GPU that no blocks per SM can run, naming the limit.
 # config.hpp names a BuildGpu, as for host_test.
 add_test(NAME grid.names_the_limit_that_leaves_no_blocks_per_sm COMMAND ${CMAKE_CXX_COMPILER}
