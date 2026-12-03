@@ -10,6 +10,7 @@
 #include "megakernel/ops/delta_rule.hpp"
 #include "megakernel/ops/device.hpp"
 #include "megakernel/ops/gated_rms_norm.hpp"
+#include "megakernel/ops/gates.hpp"
 #include "megakernel/ops/load.hpp"
 #include "megakernel/ops/logits.hpp"
 #include "megakernel/ops/matvec.hpp"
@@ -225,14 +226,10 @@ __device__ void run(DeltaInPhase, const Step<C, B>& s) {
     conv_projection<C>(typename B::Qkv{s.w->attn_qkv}, s.base, s.xs, kept, taps, start,
                        a->qkv_mixed, a->conv_out);
     matvec<C>(typename B::Z{s.w->attn_gate}, s.base, s.xs, a->z);
-    for_rows<C>(typename B::Beta{s.w->ssm_beta}, s.base, s.xs,
-                [a](unsigned r, float y) { a->beta_sigmoid[r] = sigmoid(y); });
+    write_strength<C>(typename B::Beta{s.w->ssm_beta}, s.base, s.xs, a->beta_sigmoid);
     const float* const dt_bias = f32_at(s.base, s.w->ssm_dt_bias);
     const float* const ssm_a   = f32_at(s.base, s.w->ssm_a);
-    for_rows<C>(typename B::Alpha{s.w->ssm_alpha}, s.base, s.xs,
-                [a, dt_bias, ssm_a](unsigned r, float y) {
-                    a->g[r] = softplus(y + dt_bias[r]) * ssm_a[r];
-                });
+    decay<C>(typename B::Alpha{s.w->ssm_alpha}, s.base, s.xs, dt_bias, ssm_a, a->g);
 }
 
 // The delta rule.
