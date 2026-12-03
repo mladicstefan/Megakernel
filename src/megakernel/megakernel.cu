@@ -4,6 +4,7 @@
 #include "base/numeric.hpp"
 #include "megakernel/delta_net.hpp"
 #include "megakernel/effects.hpp"
+#include "megakernel/ops/device.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
 
@@ -33,36 +34,6 @@ constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
 template <MegakernelConfig C>
 constexpr std::size_t kDynamicSharedBytes = Grid<C>::dynamic_shared ? Grid<C>::shared_bytes : 0;
 
-// Block buffer B's bytes, and where it starts in dynamic shared memory.
-template <MegakernelConfig C, class B>
-constexpr std::uint64_t kBufferBytes = B::bytes(shape_of<C>);
-template <MegakernelConfig C, class B>
-constexpr std::uint64_t kSharedOffset = fusion::shared_offset<B>(StepOps<C>{}, shape_of<C>);
-
-// Block buffer B's array, of type T, at its place in the one array of dynamic shared memory.
-template <MegakernelConfig C, class B, class T>
-__device__ T& dynamic_array() {
-    static_assert(sizeof(T) == kBufferBytes<C, B>,
-                  "a shared array is not the bytes its Block buffer declares in phases.hpp");
-    static_assert(kSharedOffset<C, B> % alignof(T) == 0,
-                  "a Block buffer starts off its values' alignment in dynamic shared memory");
-    extern __shared__ float4 dynamic_shared[]; // 16-byte aligned
-    return *reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(dynamic_shared) +
-                                 kSharedOffset<C, B>);
-}
-// How a function declares Block buffer B's array T: `__shared__ BlockArray<C, B, T> name;`.
-// Within the static limit it is T, a plain __shared__ array, the code qwen3 gets; past it, an
-// empty object that indexes and decays as T does, into B's place in dynamic shared memory, and
-// that nothing reads, so it keeps no byte. Not a function that returns a reference: indexing
-// through one changes qwen3's SASS.
-template <MegakernelConfig C, class B, class T>
-struct DynamicArray {
-    __device__ auto& operator[](unsigned i) const { return dynamic_array<C, B, T>()[i]; }
-    __device__ operator std::remove_extent_t<T>*() const { return dynamic_array<C, B, T>(); }
-};
-template <MegakernelConfig C, class B, class T>
-using BlockArray = std::conditional_t<Grid<C>::dynamic_shared, DynamicArray<C, B, T>, T>;
-
 // Where each tensor starts, as constants in the kernel. A matrix is its typed handle, so the
 // kernel reads its format and shape from the type. A layer's are its architecture's
 // LayerOffsets, every tensor any kind of its layers has, and its matrices are its kind's handle
@@ -89,34 +60,6 @@ constexpr Offsets<C> make_offsets() {
 // At namespace scope: a kernel may copy this, but may not call make_offsets itself.
 template <MegakernelConfig C>
 constexpr Offsets<C> kOffsets = make_offsets<C>();
-
-__device__ const float* f32_at(const std::byte* base, std::uint64_t offset) {
-    return reinterpret_cast<const float*>(base + offset);
-}
-
-// Reads a value that another block wrote during this launch. A plain load may be served
-// from this SM's L1 cache, which does not see other SMs' writes.
-__device__ float fresh(const float* p) {
-    const volatile float* v = p;
-    return *v;
-}
-
-// The sum of v over the block's threads. Every thread gets the result. scratch is shared
-// memory for one value per warp.
-template <MegakernelConfig C>
-__device__ float block_sum(float v, float* scratch) {
-    v = warp_sum(v);
-    if (threadIdx.x % warp_size == 0) {
-        scratch[threadIdx.x / warp_size] = v;
-    }
-    __syncthreads();
-    float total = 0;
-    for (unsigned w = 0; w < Grid<C>::warps_per_block; ++w) {
-        total += scratch[w];
-    }
-    __syncthreads(); // scratch is free again
-    return total;
-}
 
 // Waits until every block of the grid has finished the phase that ends here. target is
 // what sync->arrived reaches then.
@@ -164,12 +107,6 @@ __device__ void load_normed(const float* x, const float* weight, unsigned n, flo
         xs[i] = xs[i] * scale * weight[i];
     }
     __syncthreads();
-}
-
-template <MegakernelConfig C>
-__device__ Rows my_rows(unsigned rows) {
-    return rows_of(blockIdx.x * Grid<C>::warps_per_block + threadIdx.x / warp_size, rows,
-                   Grid<C>::warps);
 }
 
 // The row kernel for matrix Mat on the build's GPU: its format's, or one tuned for the pair.
