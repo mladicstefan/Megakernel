@@ -175,7 +175,7 @@ The output matrix already runs at the memory limit. The layers are 11% above it.
 | Item | State |
 |---|---|
 | Another qwen3 model | A model is a type, `Qwen3`, behind the `ModelSpec` concept, and another size is another `-DMODEL_GGUF`. Checked on crafted shapes; no second real model has run. Qwen3-4B does not fit the megakernel's static shared memory. |
-| Another model architecture | The decoders are written for the qwen3 graph only. A second architecture is a second header in `src/arch/`, named for it, plus its own Q/K norm and RoPE. |
+| Another model architecture | Two exist, qwen3 and qwen35. An architecture is a header in `src/arch/`, named for it, whose kinds of layer each name their operations in order. The megakernel's phases are cut from that list at compile time. A third needs four things. Its op list goes in `src/megakernel/phases.hpp`. Each operation it lacks needs a body in `src/megakernel/ops/`, its effects in `phases.hpp` and its run in `megakernel.cu`. Its reference pass goes in `src/reference/forward.cu`, and its llama.cpp fixtures in `tests/data/models/`. GLM4 is the next candidate; it has not been built or run. |
 | Another GPU | A GPU is one type. The build finds the installed one, or `-DMK_GPU` names one. `Rtx5070` compiles for sm_120. It has not been run, and its capacity comes from the specification. A card with no type in the catalogue builds with a generated one. Its blocks per SM are derived from the driver's limits; the preference within that range was measured on the RTX 4070 Ti SUPER only. |
 | KV cache below 16 bits | Would be a new format type. None exists. |
 | One launch for many tokens | Still one launch per token. |
