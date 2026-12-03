@@ -21,6 +21,9 @@ __device__ void logits(const Output& output, const std::byte* base, const float*
     float             best = -INFINITY;
     unsigned          at   = mine.begin;
     for (unsigned r = mine.begin; r < mine.end; ++r) {
+        if (r + 1 < mine.end) {
+            prefetch_row<C, Output>(w, r + 1);
+        }
         const float y = RowKernel<C, Output>::template dot<Output::cols>(
             w + std::size_t{r} * Output::row_blocks, xs);
         if (threadIdx.x % warp_size == 0) {

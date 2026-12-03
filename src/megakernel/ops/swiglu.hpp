@@ -17,6 +17,10 @@ __device__ void swiglu(Gate gate_w, Up up_w, const std::byte* base, const float*
     const auto* const up   = up_w.row(base, 0);
     const Rows        mine = my_rows<C>(Gate::rows);
     for (unsigned r = mine.begin; r < mine.end; ++r) {
+        if (r + 1 < mine.end) {
+            prefetch_row<C, Gate>(gate, r + 1);
+            prefetch_row<C, Up>(up, r + 1);
+        }
         const float g = RowKernel<C, Gate>::template dot<Gate::cols>(
             gate + std::size_t{r} * Gate::row_blocks, xs);
         const float u =
