@@ -564,231 +564,51 @@ struct PhaseOf {
     static constexpr unsigned threads = threads_of_ops<C, Os...>();
 };
 
-// A phase is a type: what every block does between two barriers. effects says what it
-// touches, and how the grid splits each buffer, for configuration C; weights, the bytes of the
-// matrices whose rows its warps split, each streamed once a step, read from Ms, the layer's
-// kind or, for a phase outside the layers, the model. A phase that needs a block of exactly n
-// threads states threads = n; one that states none runs on any. megakernel.cu's
-// run(phase, step) does the work.
+// A phase is a type: what every block does between two barriers, its operations in order. Its
+// effects, weights and threads are theirs (PhaseOf). megakernel.cu's run(phase, step) does the
+// work.
 
-// Q, K and V of the normed residual stream.
-struct QkvPhase {
-    using ops = PhaseOf<RmsNorm<buf::Residual, tensor::AttnNorm>, MatVec<tensor::Q, buf::Qcur>,
-                        MatVec<tensor::K, buf::Kcur>, MatVec<tensor::V, buf::Vcur>>;
-    // Every block norms the whole stream; the grid's warps split each matrix's rows.
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>, Fill<buf::Xs<C>>,
-                                    Fill<buf::Scratch>,
-                                    fusion::Wr<buf::Qcur<C>, fusion::Rows<kQ<C>>>,
-                                    fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
-                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights =
-        fusion::matrix_bytes<typename Ms::Q, typename Ms::K, typename Ms::V>;
-};
-
+// Q, K and V of the normed residual stream: every block norms the whole stream; the grid's warps
+// split each matrix's rows.
+using QkvPhase = PhaseOf<RmsNorm<buf::Residual, tensor::AttnNorm>, MatVec<tensor::Q, buf::Qcur>,
+                         MatVec<tensor::K, buf::Kcur>, MatVec<tensor::V, buf::Vcur>>;
 // Every block sums its part of the softmax of one KV head's query heads.
-struct AttentionPartPhase {
-    using ops = PhaseOf<AttentionPart>;
-    // Every member of a KV head reads its heads of Q, K and V and its cached positions; the
-    // first member, block kv_head, appends this position to the cache.
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Qcur<C>>, fusion::Rd<buf::Kcur<C>>,
-                                    fusion::Rd<buf::Vcur<C>>, fusion::Rd<buf::KvCache<C>>,
-                                    fusion::Up<buf::KvCache<C>, fusion::Units<C::Model::n_head_kv>>,
-                                    fusion::Wr<buf::Partials, fusion::PerBlock>,
-                                    Fill<buf::AttnQ<C>>, Fill<buf::AttnK<C>>, Fill<buf::AttnV<C>>,
-                                    Fill<buf::WarpMax<C>>, Fill<buf::WarpSum<C>>,
-                                    Fill<buf::WarpAcc<C>>, Fill<buf::Scratch>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-    // It merges its warps with one thread per dimension of each query head of the group.
-    template <MegakernelConfig C>
-    static constexpr unsigned threads = kGroup<C> * C::Model::head_dim;
-};
-
+using AttentionPartPhase = PhaseOf<AttentionPart>;
 // One block per KV head merges the parts into kqv_out.
-struct AttentionMergePhase {
-    using ops = PhaseOf<AttentionMerge>;
-    // Block kv_head reads its members' partials, unit kv_head, and writes its query heads.
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Partials, fusion::Units<C::Model::n_head_kv>>,
-                                    fusion::Wr<buf::KqvOut<C>, fusion::Units<C::Model::n_head_kv>>,
-                                    Fill<buf::MergeMax<C>>, Fill<buf::MergeSum<C>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-    // One thread per dimension of each query head of the group.
-    template <MegakernelConfig C>
-    static constexpr unsigned threads = kGroup<C> * C::Model::head_dim;
-};
-
+using AttentionMergePhase = PhaseOf<AttentionMerge>;
 // The output projection, added to the residual stream.
-struct OutputPhase {
-    using ops = PhaseOf<Load<buf::KqvOut>, MatVecAdd<tensor::O, buf::Residual, buf::FfnInp>>;
-    // A warp adds the stream's rows it writes.
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::KqvOut<C>>, Fill<buf::Xs<C>>,
-                                    fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
-                                    fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::O>;
-};
-
-// Gate and up of the normed stream, through SwiGLU. A warp does both rows.
-struct FfnPhase {
-    using ops = PhaseOf<RmsNorm<buf::FfnInp, tensor::FfnNorm>,
-                        SwiGlu<tensor::Gate, tensor::Up, buf::FfnSwiglu>>;
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::FfnInp<C>>, Fill<buf::Xs<C>>,
-                                    Fill<buf::Scratch>,
-                                    fusion::Wr<buf::FfnSwiglu<C>, fusion::Rows<C::Model::n_ff>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights =
-        fusion::matrix_bytes<typename Ms::Gate, typename Ms::Up>;
-};
-
+using OutputPhase = PhaseOf<Load<buf::KqvOut>, MatVecAdd<tensor::O, buf::Residual, buf::FfnInp>>;
+// Gate and up of the normed stream, through SwiGLU.
+using FfnPhase = PhaseOf<RmsNorm<buf::FfnInp, tensor::FfnNorm>,
+                         SwiGlu<tensor::Gate, tensor::Up, buf::FfnSwiglu>>;
 // Down, added to the residual stream.
-struct DownPhase {
-    using ops = PhaseOf<Load<buf::FfnSwiglu>, MatVecAdd<tensor::Down, buf::FfnInp, buf::LayerOut>>;
-    // A warp adds the rows of ffn_inp it writes to l_out.
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::FfnSwiglu<C>>, Fill<buf::Xs<C>>,
-                                    fusion::Rd<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
-                                    fusion::Wr<buf::LayerOut<C>, fusion::Rows<C::Model::n_embd>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::Down>;
-};
+using DownPhase =
+    PhaseOf<Load<buf::FfnSwiglu>, MatVecAdd<tensor::Down, buf::FfnInp, buf::LayerOut>>;
 
 // A gated attention (qwen35's): Q, its gate, K and V of the normed stream.
-struct GatedQkvPhase {
-    using ops = PhaseOf<RmsNorm<buf::Residual, tensor::AttnNorm>, MatVec<tensor::Q, buf::QG>,
-                        MatVec<tensor::K, buf::Kcur>, MatVec<tensor::V, buf::Vcur>>;
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::Residual<C>>, Fill<buf::Xs<C>>,
-                                    Fill<buf::Scratch>,
-                                    fusion::Wr<buf::QG<C>, fusion::Rows<2 * kQ<C>>>,
-                                    fusion::Wr<buf::Kcur<C>, fusion::Rows<kKvPerPos<C>>>,
-                                    fusion::Wr<buf::Vcur<C>, fusion::Rows<kKvPerPos<C>>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights =
-        fusion::matrix_bytes<typename Ms::Q, typename Ms::K, typename Ms::V>;
-};
+using GatedQkvPhase =
+    PhaseOf<RmsNorm<buf::Residual, tensor::AttnNorm>, MatVec<tensor::Q, buf::QG>,
+            MatVec<tensor::K, buf::Kcur>, MatVec<tensor::V, buf::Vcur>>;
+// Its softmax parts, and its merge.
+using GatedAttentionPartPhase  = PhaseOf<GatedAttentionPart>;
+using GatedAttentionMergePhase = PhaseOf<GatedAttentionMerge>;
 
-// Its softmax parts: AttentionPartPhase's, with one thread per dimension of a head.
-struct GatedAttentionPartPhase {
-    using ops = PhaseOf<GatedAttentionPart>;
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::QG<C>>, fusion::Rd<buf::Kcur<C>>,
-                                    fusion::Rd<buf::Vcur<C>>, fusion::Rd<buf::KvCache<C>>,
-                                    fusion::Up<buf::KvCache<C>, fusion::Units<C::Model::n_head_kv>>,
-                                    fusion::Wr<buf::Partials, fusion::PerBlock>,
-                                    Fill<buf::AttnQ<C>>, Fill<buf::AttnK<C>>, Fill<buf::AttnV<C>>,
-                                    Fill<buf::WarpMax<C>>, Fill<buf::WarpSum<C>>,
-                                    Fill<buf::WarpAcc<C>>, Fill<buf::Scratch>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-    template <MegakernelConfig C>
-    static constexpr unsigned threads = C::Model::head_dim;
-};
-
-// Its merge, which multiplies each output by the sigmoid of its gate.
-struct GatedAttentionMergePhase {
-    using ops = PhaseOf<GatedAttentionMerge>;
-    template <MegakernelConfig C>
-    using effects =
-        fusion::Effects<fusion::Rd<buf::Partials, fusion::Units<C::Model::n_head_kv>>,
-                        fusion::Rd<buf::QG<C>>,
-                        fusion::Wr<buf::KqvPregate, fusion::Units<C::Model::n_head_kv>>,
-                        fusion::Wr<buf::KqvOut<C>, fusion::Units<C::Model::n_head_kv>>,
-                        Fill<buf::MergeMax<C>>, Fill<buf::MergeSum<C>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-    template <MegakernelConfig C>
-    static constexpr unsigned threads = C::Model::head_dim;
-};
-
-// A gated delta net (qwen35's): its projections of the normed stream and its convolution. The
-// warp that computes row c of q, k and v stacked convolves channel c and owns its state.
-struct DeltaInPhase {
-    using ops = PhaseOf<RmsNorm<buf::Residual, tensor::AttnNorm>, ConvProjection<tensor::Qkv>,
-                        MatVec<tensor::Z, buf::Z>, BetaGate<tensor::Beta>,
-                        DecayGate<tensor::Alpha>>;
-    template <MegakernelConfig C>
-    using effects =
-        fusion::Effects<fusion::Rd<buf::Residual<C>>, Fill<buf::Xs<C>>, Fill<buf::Scratch>,
-                        fusion::Wr<buf::QkvMixed, fusion::Rows<kConvChannels<C>>>,
-                        fusion::Wr<buf::ConvOut<C>, fusion::Rows<kConvChannels<C>>>,
-                        fusion::Up<buf::ConvState<C>, fusion::Rows<kConvChannels<C>>>,
-                        fusion::Wr<buf::Z<C>, fusion::Rows<kValueDim<C>>>,
-                        fusion::Wr<buf::Beta<C>, fusion::Rows<C::Model::n_v_heads>>,
-                        fusion::Wr<buf::Decay<C>, fusion::Rows<C::Model::n_v_heads>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights =
-        fusion::matrix_bytes<typename Ms::Qkv, typename Ms::Z, typename Ms::Beta,
-                             typename Ms::Alpha>;
-};
-
-// The delta rule. The warp that owns row r of the value heads' states, stacked, rewrites it in
-// place and writes output r; it normalizes its head's q and k itself.
-struct DeltaRulePhase {
-    using ops = PhaseOf<DeltaRule>;
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Rd<buf::ConvOut<C>>, fusion::Rd<buf::Beta<C>>,
-                                    fusion::Rd<buf::Decay<C>>,
-                                    fusion::Up<buf::SsmState<C>, fusion::Rows<kValueDim<C>>>,
-                                    fusion::Wr<buf::CoreOut<C>, fusion::Rows<kValueDim<C>>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-};
-
+// A gated delta net (qwen35's): its projections of the normed stream and its convolution.
+using DeltaInPhase =
+    PhaseOf<RmsNorm<buf::Residual, tensor::AttnNorm>, ConvProjection<tensor::Qkv>,
+            MatVec<tensor::Z, buf::Z>, BetaGate<tensor::Beta>, DecayGate<tensor::Alpha>>;
+// The delta rule.
+using DeltaRulePhase = PhaseOf<DeltaRule>;
 // The gated RMSNorm of each value head, which every block computes as it loads the output for
 // ssm_out, and ssm_out added to the residual stream.
-struct DeltaOutPhase {
-    using ops = PhaseOf<GatedNormHeads,
-                        MatVecAdd<tensor::SsmOut, buf::Residual, buf::FfnInp, AttnOutOf>>;
-    template <MegakernelConfig C>
-    using effects =
-        fusion::Effects<fusion::Rd<buf::CoreOut<C>>, fusion::Rd<buf::Z<C>>, Fill<buf::Xs<C>>,
-                        fusion::Wr<buf::GatedNorm, fusion::One>,
-                        fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
-                        fusion::Wr<buf::AttnOut, fusion::Rows<C::Model::n_embd>>,
-                        fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::SsmOut>;
-};
+using DeltaOutPhase =
+    PhaseOf<GatedNormHeads, MatVecAdd<tensor::SsmOut, buf::Residual, buf::FfnInp, AttnOutOf>>;
 
-// The phases before and after the layers, which the kernel runs inline. The embedding row, by
-// block 0.
-struct EmbedPhase {
-    using ops = PhaseOf<Embed>;
-    template <MegakernelConfig C>
-    using effects = fusion::Effects<fusion::Wr<buf::Residual<C>, fusion::One>>;
-    // shortcut: its one row of the embedding (2 KB for Qwen3-0.6B) is left out, as are the
-    // norms' weights; count them when a model's are large enough to matter.
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-};
-// The logits of the normed stream, and each block's best one.
-struct LogitsPhase {
-    using ops = PhaseOf<RmsNorm<buf::LayerOut, tensor::OutputNorm>, Logits>;
-    template <MegakernelConfig C>
-    using effects =
-        fusion::Effects<fusion::Rd<buf::LayerOut<C>>, Fill<buf::Xs<C>>, Fill<buf::Scratch>,
-                        fusion::Wr<buf::ResultOutput, fusion::Rows<C::Model::n_vocab>>,
-                        Fill<buf::WarpLogit>, Fill<buf::WarpToken>,
-                        fusion::Wr<buf::Best, fusion::PerBlock>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename Ms::Output>;
-};
-// Block 0 picks the step's token from the blocks' best.
-struct PickPhase {
-    using ops = PhaseOf<Pick>;
-    template <MegakernelConfig C>
-    using effects =
-        fusion::Effects<fusion::Rd<buf::Best, fusion::One>, fusion::Wr<buf::Token, fusion::One>>;
-    template <class Ms>
-    static constexpr std::uint64_t weights = 0;
-};
+// The phases before and after the layers, which the kernel runs inline: the embedding row; the
+// logits of the normed stream and each block's best one; the pick of the step's token.
+using EmbedPhase  = PhaseOf<Embed>;
+using LogitsPhase = PhaseOf<RmsNorm<buf::LayerOut, tensor::OutputNorm>, Logits>;
+using PickPhase   = PhaseOf<Pick>;
 
 // The schedule of one layer: its phases, in the order every block runs them. A kind of layer
 // names its own as Phases. To swap a phase, or to reorder, change its list.
@@ -804,35 +624,12 @@ using GatedAttentionPhases = PhaseList<GatedQkvPhase, GatedAttentionPartPhase,
                                        GatedAttentionMergePhase, OutputPhase, FfnPhase, DownPhase>;
 using DeltaNetPhases = PhaseList<DeltaInPhase, DeltaRulePhase, DeltaOutPhase, FfnPhase, DownPhase>;
 
-// A phase that names its operations as ops declares what they do: their effects one after the
-// other, the threads one states and the sum of their weights. One that names none, a composite,
-// declares its own.
-template <class P, MegakernelConfig C>
-constexpr bool ops_agree() {
-    if constexpr (requires { typename P::ops; }) {
-        return std::is_same_v<typename P::template effects<C>,
-                              typename P::ops::template effects<C>> &&
-               op_threads<P, C>() == P::ops::template threads<C>;
-    } else {
-        return true;
-    }
-}
-template <class P, class Ms>
-constexpr bool weights_agree() {
-    if constexpr (requires { typename P::ops; }) {
-        return P::template weights<Ms> == P::ops::template weights<Ms>;
-    } else {
-        return true;
-    }
-}
 // A phase as effects.hpp's proofs take it: its effects and the threads it needs for
 // configuration C, and the weights of the matrices Ms names, asked only of a model with matrix
 // handles.
 template <class P, MegakernelConfig C, class Ms = typename C::Model>
 struct PhaseOp {
     using effects = typename P::template effects<C>;
-    static_assert(ops_agree<P, C>(),
-                  "a phase's effects or threads are not its operations', one after the other");
     static constexpr unsigned threads = [] {
         if constexpr (requires { P::template threads<C>; }) {
             return P::template threads<C>;
@@ -841,7 +638,6 @@ struct PhaseOp {
         }
     }();
     static constexpr std::uint64_t weight_bytes() {
-        static_assert(weights_agree<P, Ms>(), "a phase's weights are not the sum of its operations'");
         return P::template weights<Ms>;
     }
 };
