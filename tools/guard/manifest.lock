@@ -141,7 +141,7 @@
   "tools/guard/attacks/m3_q8_scale_off_2e-14.patch": "2297efbc8952f04cdeb68d995982f1e71472a904ca88a76f939e123d3de10fac",
   "tools/guard/attacks/m4_q8_products_fp16.patch": "a2a920f5065cb48af361be06051194a9a0fdb45e2ff1ad5c6575ef508bc60e30",
   "tools/guard/attacks/make_attacks.py": "4451009eca84daef77cabbb85b5e144f52b49c3c9cfbed8aa692a988ccb58e3f",
-  "tools/guard/guard.py": "8257a757a00e2b320bd1abc5843c7728227b8f55a8b7961c248aad1bb9588cfb",
+  "tools/guard/guard.py": "a4bef8e6e43b3e2b5eb7ab37db7d54b2faae8d792bee2ed92eb41f8b4420c947",
   "tools/guard/llama_logits.cpp": "0f46d7511d6cb355db2ab4c2eefb11c075f8ea6d9f8b695b82e1ef4632f2be21",
   "tools/guard/manifest.json": "3315330d5d2aa1968a01dea79eaca638a98de06a5e03cf1b59d16ca66dfbc945",
   "tools/reference/CMakeLists.txt": "abf0d73bf6a91fac060c8886b96ef39174d947b0c37e978dab3184bac1b9dffd",

@@ -505,6 +505,7 @@ def cmd_check(args) -> int:
     timing = [m for m in models if m.key in (set(args.time.split(",")) if args.time else
                                               touches | set(policy["timing_models_default"]))]
 
+    say(f"guard: paths and lint pass; building {len(models)} models, base and candidate")
     # -- stage 2: builds (no GPU). Base builds are cached by commit.
     v.stage = "build"
     flags = fetch_flags(repo)
@@ -526,6 +527,7 @@ def cmd_check(args) -> int:
                 raise GuardError(f"{key}: the base does not build: {b['error']}")
         elif side == "cand" and b["warnings"]:
             v.reject("build", f"{key}: the candidate's build has warnings: {b['warnings'][0][:200]}")
+    say(f"guard: built in {v.data['build_seconds']} s")
     if v.reasons:
         return finish(v, args, rdir, t_start, cand_tree)
 
@@ -552,6 +554,7 @@ def cmd_check(args) -> int:
             v.reject("static", f"{m.key}: the megakernel's SASS differs from the base's "
                                f"({b['sass_count']} -> {c['sass_count']} instructions, {c['registers']} registers) "
                                f"but the candidate did not declare it touches {m.key} (--touches)")
+    say("guard: SASS identical to the base's: " + ", ".join(f"{k} {s['sass_identical']}" for k, s in v.data["static"].items()))
     if v.reasons and not args.all_reasons:
         return finish(v, args, rdir, t_start, cand_tree)
 
@@ -563,10 +566,12 @@ def cmd_check(args) -> int:
     v.data["models"] = {}
     for m in models:
         correctness(m, v, args, seed, bdirs, base_tree, manifest, policy, rdir, llama_bins, profile)
+        say(f"guard: {m.key} correctness done ({len(v.reasons)} rejections so far); phase check: {v.data['models'][m.key].get('check', '-')}")
     if v.reasons and not args.all_reasons:
         return finish(v, args, rdir, t_start, cand_tree)
     v.stage = "sanitizers"
     sanitize(models[0], v, bdirs, seed, rdir, args)
+    say(f"guard: sanitizers {v.data['sanitizers']}")
     if v.reasons and not args.all_reasons:
         return finish(v, args, rdir, t_start, cand_tree)
 
@@ -574,6 +579,7 @@ def cmd_check(args) -> int:
     v.stage = "timing"
     for m in timing:
         timings(m, v, args, seed, bdirs, policy, rdir)
+        say(f"guard: {m.key} timing: {v.data.get('timing', {}).get(m.key, {}).get('verdict', 'rejected')}")
     return finish(v, args, rdir, t_start, cand_tree)
 
 
