@@ -6,7 +6,7 @@ the KV cache format, the GPU's SM count, architecture and memory, and the order 
 the GPU does its work.
 
 First target: decode at batch size 1 of Qwen3-0.6B (BF16) on an RTX 4070 Ti SUPER, checked
-against llama.cpp. The same source also decodes that model's Q8_0 and Q4_K_M files.
+against llama.cpp. The same source also decodes that model's Q8_0 and Q4_K_M files, and Qwen3.5-9B Q4_K_M.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
@@ -27,18 +27,22 @@ reads 1.19 GB of weights, and a simple kernel on this GPU reads 623 GB/s.
 | Model file | This engine | llama.cpp, CUDA backend | Memory bandwidth in use |
 |---|---|---|---|
 | Qwen3-0.6B BF16 | 442 tokens/s | 384 tokens/s | 81% of the card's peak |
-| Qwen3-0.6B Q8_0 | 497 tokens/s | 549 tokens/s | not measured |
-| Qwen3-0.6B Q4_K_M | 505 tokens/s | 651 tokens/s | 30% of the card's peak |
+| Qwen3-0.6B Q8_0 | 736 tokens/s | 549 tokens/s | 71% of the card's peak |
+| Qwen3-0.6B Q4_K_M | 664 tokens/s | 651 tokens/s | not measured |
+| Qwen3.5-9B Q4_K_M | 47 tokens/s | 103 tokens/s | 36% of the card's peak |
 
-Measured on 2026-12-01 and 2026-12-02 on the RTX 4070 Ti SUPER. The engine's number is the
-median step time of `forward --megakernel --generate 128` on the `planets` prompt.
-llama.cpp's is `llama-bench -ngl 99 -p 0 -n 128 -r 10` at release b12200. Nsight Compute
-measured the bandwidth over one step.
+Measured from 2026-12-01 to 2026-12-03 on the RTX 4070 Ti SUPER. The engine's number is the
+median step time of `forward --megakernel` over 141 steps: 2.264 ms for BF16, and 1.359 ms,
+1.506 ms and 21.45 ms for the other three, as `tune/gate.py` measured them. llama.cpp's is
+`llama-bench -ngl 99 -p 0 -n 128 -r 10` at release b12200. Nsight Compute measured the
+bandwidth over one step.
 
-The engine is faster than llama.cpp on BF16 and slower on both quantized files. The BF16
-row kernel loads 128 bits at a time and runs near the card's memory limit. The Q4_K and
-Q6_K row kernels load 8 and 16 bits at a time, and their threads spend more than half of a
-step waiting for those loads. Nobody has tuned the quantized row kernels on `master` yet.
+The engine is faster than llama.cpp on the three files of Qwen3-0.6B and slower on
+Qwen3.5-9B. BF16's row kernel loads 128 bits at a time and runs near the card's memory
+limit. Q8_0 and Q4_K have row kernels tuned for this card, in `src/config/tuned/`. Q5_K and
+Q6_K, which hold about 2.3 GB of the 9B's weights, still load 8 and 16 bits at a time. The
+9B also runs one block per SM where the small models run two, because its registers and its
+shared memory each leave no room for a second.
 
 In every diagram below, teal marks what is fixed at compile time and orange marks what
 arrives at run time.
