@@ -140,9 +140,9 @@ __device__ void run(QkvPhase, const Step<C, B>& s) {
     using M       = typename C::Model;
     auto* const a = s.out;
     load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(typename B::Q{s.w->q}, s.base, s.xs, [a](unsigned r, float y) { a->Qcur[r] = y; });
-    for_rows<C>(typename B::K{s.w->k}, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
-    for_rows<C>(typename B::V{s.w->v}, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
+    matvec<C>(typename B::Q{s.w->q}, s.base, s.xs, a->Qcur);
+    matvec<C>(typename B::K{s.w->k}, s.base, s.xs, a->Kcur);
+    matvec<C>(typename B::V{s.w->v}, s.base, s.xs, a->Vcur);
 }
 
 template <MegakernelConfig C, class B>
@@ -189,10 +189,9 @@ __device__ void run(GatedQkvPhase, const Step<C, B>& s) {
     using M       = typename C::Model;
     auto* const a = s.out;
     load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(typename B::Q{s.w->q}, s.base, s.xs,
-                [a](unsigned r, float y) { a->Qcur_full[r] = y; });
-    for_rows<C>(typename B::K{s.w->k}, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
-    for_rows<C>(typename B::V{s.w->v}, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
+    matvec<C>(typename B::Q{s.w->q}, s.base, s.xs, a->Qcur_full);
+    matvec<C>(typename B::K{s.w->k}, s.base, s.xs, a->Kcur);
+    matvec<C>(typename B::V{s.w->v}, s.base, s.xs, a->Vcur);
 }
 
 template <MegakernelConfig C, class B>
@@ -225,8 +224,7 @@ __device__ void run(DeltaInPhase, const Step<C, B>& s) {
     load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
     conv_projection<C>(typename B::Qkv{s.w->attn_qkv}, s.base, s.xs, kept, taps, start,
                        a->qkv_mixed, a->conv_out);
-    for_rows<C>(typename B::Z{s.w->attn_gate}, s.base, s.xs,
-                [a](unsigned r, float y) { a->z[r] = y; });
+    matvec<C>(typename B::Z{s.w->attn_gate}, s.base, s.xs, a->z);
     for_rows<C>(typename B::Beta{s.w->ssm_beta}, s.base, s.xs,
                 [a](unsigned r, float y) { a->beta_sigmoid[r] = sigmoid(y); });
     const float* const dt_bias = f32_at(s.base, s.w->ssm_dt_bias);

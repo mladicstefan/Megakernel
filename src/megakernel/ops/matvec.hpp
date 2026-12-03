@@ -25,5 +25,10 @@ __device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store st
         }
     }
 }
+// out[r] = W[r] . xs for each of this warp's rows of w.
+template <MegakernelConfig C, MatrixHandle Mat>
+__device__ void matvec(Mat w, const std::byte* base, const float* xs, float* out) {
+    for_rows<C>(w, base, xs, [out](unsigned r, float y) { out[r] = y; });
+}
 } // namespace
 } // namespace mk
