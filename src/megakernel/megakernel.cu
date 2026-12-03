@@ -4,6 +4,7 @@
 #include "base/numeric.hpp"
 #include "megakernel/delta_net.hpp"
 #include "megakernel/effects.hpp"
+#include "megakernel/ops/add.hpp"
 #include "megakernel/ops/attention.hpp"
 #include "megakernel/ops/device.hpp"
 #include "megakernel/ops/load.hpp"
@@ -160,11 +161,8 @@ __device__ void run(AttentionMergePhase, const Step<C, B>& s) {
 
 template <MegakernelConfig C, class B>
 __device__ void run(OutputPhase, const Step<C, B>& s) {
-    auto* const        a = s.out;
-    const float* const x = s.x;
     load<C>(s.in->kqv_out, kQ<C>, s.xs);
-    for_rows<C>(typename B::O{s.w->o}, s.base, s.xs,
-                [a, x](unsigned r, float y) { a->ffn_inp[r] = y + fresh(x + r); });
+    matvec_add<C>(typename B::O{s.w->o}, s.base, s.xs, s.x, s.out->ffn_inp);
 }
 
 template <MegakernelConfig C, class B>
@@ -177,12 +175,8 @@ __device__ void run(FfnPhase, const Step<C, B>& s) {
 
 template <MegakernelConfig C, class B>
 __device__ void run(DownPhase, const Step<C, B>& s) {
-    using M             = typename C::Model;
-    auto* const       a = s.out;
-    const auto* const i = s.in;
-    load<C>(i->ffn_swiglu, M::n_ff, s.xs);
-    for_rows<C>(typename B::Down{s.w->down}, s.base, s.xs,
-                [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
+    load<C>(s.in->ffn_swiglu, C::Model::n_ff, s.xs);
+    matvec_add<C>(typename B::Down{s.w->down}, s.base, s.xs, s.in->ffn_inp, s.out->l_out);
 }
 
 // qwen35's gated attention.
