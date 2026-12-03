@@ -252,13 +252,11 @@ __device__ void run(DeltaRule, const Step<C, B>& s) {
 }
 
 // The gated RMSNorm of each value head, by every block as it loads the delta rule's output for
-// ssm_out; block 0 keeps it. Then ssm_out, added to the residual stream.
+// ssm_out; block 0 keeps it.
 template <MegakernelConfig C, class B>
-__device__ void run(DeltaOutPhase, const Step<C, B>& s) {
+__device__ void run(GatedNormHeads, const Step<C, B>& s) {
     gated_norm_heads<C>(s.in->delta_out, s.in->z, f32_at(s.base, s.w->ssm_norm), s.xs,
                         s.out->gated_norm);
-    matvec_add<C>(typename B::SsmOut{s.w->ssm_out}, s.base, s.xs, s.x, s.out->attn_out,
-                  s.out->ffn_inp);
 }
 
 // A phase of a layer of kind B: its effects say what it touches, and run does it.
