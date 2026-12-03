@@ -181,10 +181,26 @@ __device__ void run(SwiGlu<Gate, Up, Out>, const Step<C, B>& s) {
     swiglu<C>(matrix<Gate>(s), matrix<Up>(s), s.base, s.xs, Out<C>::field(*s.out));
 }
 
-// A phase: its operations, in order.
+// What an operation reads of the step before its phase's first operation runs, which its run
+// then takes: for most, nothing.
+struct Nothing {};
+template <class O, MegakernelConfig C, class B>
+__device__ Nothing before(O, const Step<C, B>&) {
+    return {};
+}
+template <class O, MegakernelConfig C, class B>
+__device__ void run(O, const Step<C, B>& s, Nothing) {
+    run(O{}, s);
+}
+
+// A phase: its operations, in order, after each has read what it reads before them (es).
+template <MegakernelConfig C, class B, class... Os, class... Es>
+__device__ void run_ops(PhaseOf<Os...>, const Step<C, B>& s, Es... es) {
+    (run(Os{}, s, es), ...);
+}
 template <MegakernelConfig C, class B, class... Os>
 __device__ void run(PhaseOf<Os...>, const Step<C, B>& s) {
-    (run(Os{}, s), ...);
+    run_ops(PhaseOf<Os...>{}, s, before(Os{}, s)...);
 }
 
 // Attention's halves, by the blocks that take part: every member of a KV head, then one block
@@ -225,23 +241,36 @@ __device__ void run(GatedAttentionMerge, const Step<C, B>& s) {
     }
 }
 
-// qwen35's gated delta net. Its projections, and the convolution of each channel the warp
-// computes, with the channel's kept inputs: zeros at position 0, where a sequence starts.
-template <MegakernelConfig C, class B>
-__device__ void run(DeltaInPhase, const Step<C, B>& s) {
-    using M                  = typename C::Model;
-    auto* const        a     = s.out;
-    float* const       kept  = s.state.conv;
-    const float* const taps  = f32_at(s.base, s.w->ssm_conv1d);
-    const bool         start = s.pos == 0;
-    load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    conv_projection<C>(typename B::Qkv{s.w->attn_qkv}, s.base, s.xs, kept, taps, start,
-                       a->qkv_mixed, a->conv_out);
-    matvec<C>(typename B::Z{s.w->attn_gate}, s.base, s.xs, a->z);
-    write_strength<C>(typename B::Beta{s.w->ssm_beta}, s.base, s.xs, a->beta_sigmoid);
+// qwen35's gated delta net. Its projection to q, k and v, and the convolution of each channel
+// the warp computes, with the channel's kept inputs: zeros at position 0, where a sequence
+// starts.
+// It reads its state, its taps and whether a sequence starts before the norm before it: read
+// after it, the 9B's kernel is 24 instructions longer.
+struct ConvEarly {
+    float*       kept;
+    const float* taps;
+    bool         start;
+};
+template <MegakernelConfig C, class B, class W>
+__device__ ConvEarly before(ConvProjection<W>, const Step<C, B>& s) {
+    return {s.state.conv, f32_at(s.base, s.w->ssm_conv1d), s.pos == 0};
+}
+template <MegakernelConfig C, class B, class W>
+__device__ void run(ConvProjection<W>, const Step<C, B>& s, ConvEarly e) {
+    conv_projection<C>(matrix<W>(s), s.base, s.xs, e.kept, e.taps, e.start, s.out->qkv_mixed,
+                       s.out->conv_out);
+}
+
+// Its gates of each value head.
+template <MegakernelConfig C, class B, class W>
+__device__ void run(BetaGate<W>, const Step<C, B>& s) {
+    write_strength<C>(matrix<W>(s), s.base, s.xs, s.out->beta_sigmoid);
+}
+template <MegakernelConfig C, class B, class W>
+__device__ void run(DecayGate<W>, const Step<C, B>& s) {
     const float* const dt_bias = f32_at(s.base, s.w->ssm_dt_bias);
     const float* const ssm_a   = f32_at(s.base, s.w->ssm_a);
-    decay<C>(typename B::Alpha{s.w->ssm_alpha}, s.base, s.xs, dt_bias, ssm_a, a->g);
+    decay<C>(matrix<W>(s), s.base, s.xs, dt_bias, ssm_a, s.out->g);
 }
 
 // The delta rule.
