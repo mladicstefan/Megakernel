@@ -213,11 +213,13 @@ def check_paths(manifest, profile, base_snap, cand_snap):
 
 def lint_added(manifest, base_tree, cand_tree, changed, policy):
     reasons, added = [], 0
-    pats = [re.compile(x) for x in manifest["lint"]["forbid"]]
+    kernels = manifest["lint"]["row_kernels"]
     for p in changed:
         new = cand_tree / p
         if not new.is_file():
             continue
+        pats = [re.compile(x) for x in manifest["lint"]["forbid"] +
+                (kernels["forbid"] if any(glob_re(g).match(p) for g in kernels["globs"]) else [])]
         data = new.read_bytes()
         if len(data) > policy["file_bytes_max"]:
             reasons.append(f"{p}: {len(data)} bytes, past the {policy['file_bytes_max']} a file may have")
@@ -277,7 +279,8 @@ class Model:
         else:
             ids = np.arange(n_vocab)
         cache.parent.mkdir(parents=True, exist_ok=True)
-        np.save(cache, ids)
+        np.save(tmp := cache.with_suffix(".tmp.npy"), ids)
+        tmp.replace(cache)  # a full disk must not leave a truncated cache that every later run trusts
         return ids
 
     def fresh_tokens(self, seed: int, n: int) -> list[int]:
@@ -339,8 +342,10 @@ def static_numbers(bdir: Path, scratch: Path) -> dict:
             k = "megakernel" in line
         if k and (m := re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", line)):
             spill_st, spill_ld = int(m[1]), int(m[2])
-        if k and (m := re.search(r"Used (\d+) registers.*?(\d+) bytes smem", line)):
-            regs, smem = int(m[1]), int(m[2])
+        if k and (m := re.search(r"Used (\d+) registers", line)):
+            # a kernel with only dynamic shared memory (the 9B's) prints no smem
+            s = re.search(r"(\d+) bytes smem", line)
+            regs, smem = int(m[1]), int(s[1]) if s else 0
     if regs is None:
         raise GuardError("could not read ptxas' numbers for the megakernel")
 
@@ -495,7 +500,7 @@ def cmd_check(args) -> int:
         raise GuardError("no models selected")
     for m in models:
         m.ensure()
-    touches = set(models_keys(args.touches, models))
+    touches = set(models_keys(args.touches, models, manifest))
     timing = [m for m in models if m.key in (set(args.time.split(",")) if args.time else
                                               touches | set(policy["timing_models_default"]))]
 
@@ -538,6 +543,10 @@ def cmd_check(args) -> int:
         v.data["static"][m.key]["sass_identical"] = same
         if c["spill_stores"] > b["spill_stores"] or c["spill_loads"] > b["spill_loads"]:
             v.reject("static", f"{m.key}: the megakernel spills registers ({c['spill_stores']} B stored, base {b['spill_stores']})")
+        # every block of the persistent grid must stay resident, and the capacity proof counted
+        # the base's static shared memory, not the candidate's (arena/tuning-gatebox's rule)
+        if c["smem"] > b["smem"]:
+            v.reject("static", f"{m.key}: the megakernel takes {c['smem']} B of static shared memory, the base {b['smem']}")
         if m.key not in touches and not same:
             v.reject("static", f"{m.key}: the megakernel's SASS differs from the base's "
                                f"({b['sass_count']} -> {c['sass_count']} instructions, {c['registers']} registers) "
@@ -567,16 +576,17 @@ def cmd_check(args) -> int:
     return finish(v, args, rdir, t_start, cand_tree)
 
 
-def models_keys(spec, models):
+def models_keys(spec, models, manifest):
     if spec in ("none", ""):
         return []
     if spec == "all":
         return [m.key for m in models]
     keys = spec.split(",")
-    unknown = set(keys) - {m.key for m in models}
+    unknown = set(keys) - {s["key"] for s in manifest["models"]}
     if unknown:
-        raise GuardError(f"--touches names {sorted(unknown)}, not in the model set")
-    return keys
+        raise GuardError(f"--touches names {sorted(unknown)}, not in the manifest's models")
+    # a manifest model this run leaves out (the 9B without --slow) has no SASS to compare
+    return [k for k in keys if k in {m.key for m in models}]
 
 
 def ensure_llama(kind, base_tree, manifest, work) -> Path:

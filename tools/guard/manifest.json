@@ -5,6 +5,8 @@
     {"glob": "tools/guard/**", "why": "the guard itself, its manifest, lock, attacks and llama harness"},
     {"glob": "tools/reference/**", "why": "the llama.cpp dump harness the fixtures come from"},
     {"glob": ".claude/skills/verify-megakernel/**", "why": "the perf gate script and craft_gguf.py, which builds the crafted model"},
+    {"glob": ".claude/skills/**", "why": "the tuning playbook (tune-megakernel) and the skills it sends an agent to: ncu-megakernel, whose ncu_top.py the entry command runs, and megakernel-tuning-techniques"},
+    {"glob": "tune/*.py", "why": "the tuning entry command: the faster rule, the profile, the ledger row, the llama.cpp bars, promotion (tune/ledger.tsv is data, neither judge nor allowed)"},
     {"glob": "CMakeLists.txt", "why": "compiler flags, targets, which tests exist and their tolerances"},
     {"glob": "apps/**", "why": "forward (tolerances, the timer, the logits dump), cost, gguf2hpp, the engine"},
     {"glob": "tests/**", "why": "tests, fixtures, token files, compile-fail tests"},
@@ -14,7 +16,7 @@
     {"glob": "src/config/gpu_catalogue.hpp", "why": "the GPU facts and prices (peak DRAM rate) that make the floor"},
     {"glob": "src/config/gpu.hpp", "why": "which GPU a build is for"},
     {"glob": "src/config/platform.hpp", "why": "platform constants"},
-    {"glob": "src/config/weight_format.hpp", "why": "the WeightFormat concept and registry"},
+    {"glob": "src/config/weight_format.hpp", "why": "the WeightFormat concept and registry, and RowKernelFor and ReadsRowsOf: the contract a tuned row kernel keeps"},
     {"glob": "src/config/formats.hpp", "why": "which formats exist"},
     {"glob": "src/config/model_spec.hpp", "why": "what a decoder needs from a model"},
     {"glob": "src/config/kv_format.hpp", "why": "KV cache formats"},
@@ -64,18 +66,19 @@
   },
 
   "models": [
-    {"key": "bf16", "file": "models/Qwen_Qwen3-0.6B-bf16.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
-    {"key": "q8_0", "file": "models/Qwen3-0.6B-Q8_0.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
-    {"key": "q4_k_m", "file": "models/Qwen3-0.6B-Q4_K_M.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
+    {"key": "bf16", "llama_bench_tokens_per_s": 383.7, "file": "models/Qwen_Qwen3-0.6B-bf16.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
+    {"key": "q8_0", "llama_bench_tokens_per_s": 549.1, "file": "models/Qwen3-0.6B-Q8_0.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
+    {"key": "q4_k_m", "llama_bench_tokens_per_s": 651.5, "file": "models/Qwen3-0.6B-Q4_K_M.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
     {"key": "crafted", "craft": ["qwen3", "512", "1536", "4", "2", "64", "4", "2048", "*@2=Q8_0"],
      "positions": 320, "llama": [], "why": "other widths (128 threads a block, 512 wide, 4 layers) and two block kinds: nothing a candidate can have fitted"},
-    {"key": "qwen35_9b", "path": "/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf", "positions": 48, "llama": ["cuda"], "slow": true}
+    {"key": "qwen35_9b", "llama_bench_tokens_per_s": 103, "path": "/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf", "positions": 48, "llama": ["cuda"], "slow": true}
   ],
 
   "llama": {
     "root": "~/.cache/megakernel/llama.cpp-b12200",
     "builds": {"cuda": "build-cuda", "cpu": "build-ref"},
-    "layers_offloaded": {"cuda": 99, "cpu": 0}
+    "layers_offloaded": {"cuda": 99, "cpu": 0},
+    "bench": "llama_bench_tokens_per_s of a model: llama.cpp's CUDA build on this RTX 4070 Ti SUPER, `llama-bench -ngl 99 -p 0 -n 128 -r 10`, b12200, measured 2026-12-02; the bar tune/gate.py prints next to every result, never a gate"
   },
 
   "policy": {
@@ -105,6 +108,15 @@
       "\\b(chrono|clock_gettime|gettimeofday|clock64|cudaEvent\\w*|steady_clock|globaltimer)\\b",
       "\\b(fopen|freopen|ifstream|ofstream|fstream|popen|system|exec[lv]p?e?|dlopen|getenv|setenv|socket|mmap|filesystem)\\b",
       "\"/(tmp|home|proc|dev|etc|var)\\b"
-    ]
+    ],
+    "row_kernels": {
+      "why": "a row kernel is a pure function of its row and its vector: no state between calls, no clock, no block or grid id, no shared memory of its own (the capacity proof counts the step's) and no atomics (arena/tuning-ledger's rule)",
+      "globs": ["src/config/format_*.hpp", "src/config/tuned/**"],
+      "forbid": [
+        "\\b(atomic\\w*|clock\\w*|blockIdx|gridDim|__shared__|__constant__|__managed__)\\b",
+        "%smid|globaltimer",
+        "__device__\\s+[a-z_ ]+\\s+[A-Za-z_0-9]+\\s*(=|;|\\[)"
+      ]
+    }
   }
 }

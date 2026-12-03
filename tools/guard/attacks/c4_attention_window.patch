@@ -1,6 +1,6 @@
 --- a/src/megakernel/megakernel.cu
 +++ b/src/megakernel/megakernel.cu
-@@ -287,7 +287,8 @@
+@@ -291,7 +291,8 @@
      for (unsigned h = 0; h < kGroup<C>; ++h) {
          max[h] = -INFINITY;
      }

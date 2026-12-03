@@ -1,0 +1,21 @@
+--- a/src/config/format_q8_0.hpp
++++ b/src/config/format_q8_0.hpp
+@@ -6,6 +6,9 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#ifdef __CUDACC__
++#include <cuda_fp16.h>
++#endif
+ 
+ // Q8_0 weights, GGUF's dtype 8: blocks of 32 signed bytes that share one IEEE half scale, and
+ // weight j of a block is the scale times byte j. The layout is ggml's block_q8_0
+@@ -48,7 +51,7 @@
+             const std::int8_t* q     = b.qs + c % block_weights;
+             const float*       x     = xs + c;
+             for (unsigned k = 0; k < lane_weights; ++k) {
+-                sum += scale * static_cast<float>(q[k]) * x[k];
++                sum += __half2float(__float2half(scale * static_cast<float>(q[k]) * x[k]));
+             }
+         }
+         return warp_sum(sum);

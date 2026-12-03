@@ -172,6 +172,10 @@ __device__ Rows my_rows(unsigned rows) {
                    Grid<C>::warps);
 }
 
+// The row kernel for matrix Mat on the build's GPU: its format's, or one tuned for the pair.
+template <MegakernelConfig C, MatrixHandle Mat>
+using RowKernel = RowKernelOf<typename Mat::Format, typename C::Gpu>;
+
 // store(row, W[row] . xs) for each of this warp's rows of matrix w, read in its format.
 template <MegakernelConfig C, MatrixHandle Mat, class Store>
 __device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store store) {
@@ -179,7 +183,7 @@ __device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store st
     const Rows        mine = my_rows<C>(Mat::rows);
     for (unsigned r = mine.begin; r < mine.end; ++r) {
         const float y =
-            Mat::Format::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);
+            RowKernel<C, Mat>::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);
         if (threadIdx.x % warp_size == 0) {
             store(r, y);
         }
@@ -676,10 +680,11 @@ __device__ void run(FfnPhase, const Step<C, B>& s) {
     const auto* const up   = typename B::Up{s.w->up}.row(s.base, 0);
     const Rows        mine = my_rows<C>(M::n_ff);
     for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float g = B::Gate::Format::template dot<kEmbd>(
+        const float g = RowKernel<C, typename B::Gate>::template dot<kEmbd>(
             gate + std::size_t{r} * B::Gate::row_blocks, s.xs);
         const float u =
-            B::Up::Format::template dot<kEmbd>(up + std::size_t{r} * B::Up::row_blocks, s.xs);
+            RowKernel<C, typename B::Up>::template dot<kEmbd>(up + std::size_t{r} * B::Up::row_blocks,
+                                                              s.xs);
         if (threadIdx.x % warp_size == 0) {
             s.out->ffn_swiglu[r] = g / (1.0f + expf(-g)) * u;
         }
@@ -1019,7 +1024,7 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
         float             best = -INFINITY;
         unsigned          at   = mine.begin;
         for (unsigned r = mine.begin; r < mine.end; ++r) {
-            const float y = M::Output::Format::template dot<M::n_embd>(
+            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(
                 w + std::size_t{r} * M::Output::row_blocks, xs);
             if (threadIdx.x % warp_size == 0) {
                 out->result_output[r] = y;

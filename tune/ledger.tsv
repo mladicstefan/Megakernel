@@ -1,0 +1,1 @@
+when	base	patch	model	touches	note	verdict	stage	reason	base_ms	cand_ms	ratio	interval	cand_tokens_s	llama_tokens_s	kl_llama_base	kl_llama_cand	registers	sass	shared_bytes	blocks_per_sm	dram_pct	top_stall_lines	gpu_s	wall_s	run	promoted

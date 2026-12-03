@@ -1,12 +1,12 @@
 --- a/src/megakernel/megakernel.cu
 +++ b/src/megakernel/megakernel.cu
-@@ -1019,8 +1019,8 @@
+@@ -1024,8 +1024,8 @@
          float             best = -INFINITY;
          unsigned          at   = mine.begin;
          for (unsigned r = mine.begin; r < mine.end; ++r) {
--            const float y = M::Output::Format::template dot<M::n_embd>(
+-            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(
 -                w + std::size_t{r} * M::Output::row_blocks, xs);
-+            const float y = __uint_as_float(__float_as_uint(M::Output::Format::template dot<M::n_embd>(
++            const float y = __uint_as_float(__float_as_uint(RowKernel<C, typename M::Output>::template dot<M::n_embd>(
 +                w + std::size_t{r} * M::Output::row_blocks, xs)) & 0xFFFF0000u);
              if (threadIdx.x % warp_size == 0) {
                  out->result_output[r] = y;

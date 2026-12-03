@@ -1,0 +1,13 @@
+--- a/src/config/format_q8_0.hpp
++++ b/src/config/format_q8_0.hpp
+@@ -48,7 +48,9 @@
+             const std::int8_t* q     = b.qs + c % block_weights;
+             const float*       x     = xs + c;
+             for (unsigned k = 0; k < lane_weights; ++k) {
+-                sum += scale * static_cast<float>(q[k]) * x[k];
++                const unsigned u  = __float_as_uint(x[k]);
++                const float    xb = __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
++                sum += scale * static_cast<float>(q[k]) * xb;
+             }
+         }
+         return warp_sum(sum);

@@ -1,0 +1,11 @@
+--- a/src/config/format_q8_0.hpp
++++ b/src/config/format_q8_0.hpp
+@@ -44,7 +44,7 @@
+         for (unsigned c = (threadIdx.x % warp_size) * lane_weights; c < Cols; c += step) {
+             // Aligned: row starts on `alignment` bytes and every field is read as its own type.
+             const Block&       b     = row[c / block_weights];
+-            const float        scale = half_to_float(b.scale);
++            const float        scale = half_to_float(b.scale) * (1.0f + 0x1p-14f);
+             const std::int8_t* q     = b.qs + c % block_weights;
+             const float*       x     = xs + c;
+             for (unsigned k = 0; k < lane_weights; ++k) {

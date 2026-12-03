@@ -1,7 +1,8 @@
 # guard
 
 Answers one question for a tuning loop: should this candidate change to the megakernel be kept?
-`docs/GUARD.md` says what each check stops and what it cannot.
+`docs/GUARD.md` says what each check stops and what it cannot. A tuning agent does not call it
+directly: `tune/gate.py` does (`docs/TUNING.md`).
 
 ```bash
 # the project's Python (numpy, gguf); -I so nothing in the cwd is imported
@@ -22,6 +23,7 @@ $PY -I tools/guard/guard.py lock --base HEAD            # a person, after review
   against the base is the candidate).
 - `--touches none|all|bf16,q8_0,...`: models whose megakernel SASS the change may alter. Every
   other model's must be identical to the base's. Default `none`. `crafted` is the shapes model.
+  A manifest model the run leaves out (`qwen35_9b` without `--slow`) is ignored.
 - `--allow <glob>` (repeatable): path patterns the caller allows in addition to the manifest's
   `allowed` list; `--allowed-only` makes them the whole list. A pattern that matches a judge
   file is refused. Example for a workspace that tunes row kernels and the megakernel:
