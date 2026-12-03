@@ -8,6 +8,7 @@
 #include "megakernel/ops/attention.hpp"
 #include "megakernel/ops/device.hpp"
 #include "megakernel/ops/load.hpp"
+#include "megakernel/ops/logits.hpp"
 #include "megakernel/ops/matvec.hpp"
 #include "megakernel/ops/rms_norm.hpp"
 #include "megakernel/ops/swiglu.hpp"
@@ -497,37 +498,7 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     {
         __shared__ BlockArray<C, buf::WarpLogit, float[kWarpsPerBlock]>    warp_logit;
         __shared__ BlockArray<C, buf::WarpToken, unsigned[kWarpsPerBlock]> warp_token;
-        const auto* const w    = offsets.output.row(base, 0);
-        const Rows        mine = my_rows<C>(M::n_vocab);
-        float             best = -INFINITY;
-        unsigned          at   = mine.begin;
-        for (unsigned r = mine.begin; r < mine.end; ++r) {
-            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(
-                w + std::size_t{r} * M::Output::row_blocks, xs);
-            if (threadIdx.x % warp_size == 0) {
-                out->result_output[r] = y;
-                if (y > best) {
-                    best = y;
-                    at   = r;
-                }
-            }
-        }
-        if (threadIdx.x % warp_size == 0) {
-            warp_logit[threadIdx.x / warp_size] = best;
-            warp_token[threadIdx.x / warp_size] = at;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            // Warps hold rising rows, so the first strictly larger one is the first maximum.
-            unsigned first = 0;
-            for (unsigned warp = 1; warp < kWarpsPerBlock; ++warp) {
-                if (warp_logit[warp] > warp_logit[first]) {
-                    first = warp;
-                }
-            }
-            sync->best_logit[blockIdx.x] = warp_logit[first];
-            sync->best_token[blockIdx.x] = warp_token[first];
-        }
+        logits<C>(offsets.output, base, xs, out, sync, warp_logit, warp_token);
     }
     barrier<C>(sync, arrived += kBlocks);
 
