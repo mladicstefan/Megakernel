@@ -260,12 +260,8 @@ template <MegakernelConfig C, class B>
 __device__ void run(DeltaOutPhase, const Step<C, B>& s) {
     gated_norm_heads<C>(s.in->delta_out, s.in->z, f32_at(s.base, s.w->ssm_norm), s.xs,
                         s.out->gated_norm);
-    auto* const a = s.out;
-    const float* const x = s.x;
-    for_rows<C>(typename B::SsmOut{s.w->ssm_out}, s.base, s.xs, [a, x](unsigned r, float y) {
-        a->attn_out[r] = y;
-        a->ffn_inp[r]  = y + fresh(x + r);
-    });
+    matvec_add<C>(typename B::SsmOut{s.w->ssm_out}, s.base, s.xs, s.x, s.out->attn_out,
+                  s.out->ffn_inp);
 }
 
 // A phase of a layer of kind B: its effects say what it touches, and run does it.

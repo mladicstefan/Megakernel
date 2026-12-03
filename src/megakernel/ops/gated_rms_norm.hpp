@@ -9,8 +9,8 @@ namespace {
 // xs = each value head of x through the gated RMSNorm with weight norm and gate z, by every
 // block as it loads x for the next matrix; block 0 also keeps it in keep.
 template <MegakernelConfig C>
-__device__ void gated_norm_heads(const float* x_in, const float* z_in, const float* norm, float* xs,
-                                 float* keep) {
+__device__ void gated_norm_heads(const float* x_in, const float* z_in, const float* norm,
+                                 float* xs, float* keep) {
     using M                     = typename C::Model;
     constexpr unsigned kDim     = M::delta_dim;
     constexpr unsigned kPerLane = kDim / warp_size;

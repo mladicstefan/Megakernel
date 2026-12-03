@@ -16,5 +16,14 @@ __device__ void matvec_add(Mat w, const std::byte* base, const float* xs, const 
     for_rows<C>(w, base, xs,
                 [out, residual](unsigned r, float y) { out[r] = y + fresh(residual + r); });
 }
+// The same, keeping the projection itself in proj.
+template <MegakernelConfig C, MatrixHandle Mat>
+__device__ void matvec_add(Mat w, const std::byte* base, const float* xs, const float* residual,
+                           float* proj, float* out) {
+    for_rows<C>(w, base, xs, [proj, out, residual](unsigned r, float y) {
+        proj[r] = y;
+        out[r]  = y + fresh(residual + r);
+    });
+}
 } // namespace
 } // namespace mk
