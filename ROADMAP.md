@@ -116,6 +116,22 @@ Done when, on the 4070 Ti SUPER and the Qwen3-0.6B BF16 file:
 
 - the tokenizer and the chat template, read from the GGUF arrays that `model.hpp` already
   locates
+- first, evaluate a library against writing one. Candidates, listed from memory and not yet
+  checked for licence, size or upkeep:
+  - llama.cpp's own tokenizer (`libllama`, loaded vocabulary-only): reads the GGUF arrays,
+    is the reference the tokens are compared with, and the reference tool already builds
+    it. It puts llama.cpp inside the engine binary.
+  - `tokenizers-cpp` (mlc-ai), a C++ wrapper of Hugging Face's `tokenizers`: needs a Rust
+    toolchain and a `tokenizer.json` next to the GGUF.
+  - SentencePiece: C++ with no Rust, for models whose GGUF says `llama` or `t5`. Qwen's
+    says byte-pair (`gpt2`), which it does not cover.
+  - for the chat template alone, `minja`: a header-only Jinja subset that llama.cpp has
+    used. The alternative is one fixed chat format per architecture, as a type.
+  Judge each by: reads the vocabulary from the GGUF with no second file, token IDs equal
+  llama.cpp's on the fixture prompts and a multilingual text, what it adds to the build,
+  and whether untrusted vocabulary strings are validated. Writing one: token IDs to text
+  is small; text to token IDs needs byte-pair merging and Unicode category tables for the
+  pre-split rule, where exact agreement is hardest.
 - sampling (greedy, temperature, top-k, top-p) with a seed
 - a prefill path for the prompt, so a long prompt does not pay one decode step per token
 - `engine "prompt"` streams text
