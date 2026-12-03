@@ -62,7 +62,8 @@ every model in the set and wrong for another shape or GPU; the 9B (`--slow`) is 
 
 **4. Skipping work.** Defence: full logits of 320 positions from the candidate's own `forward
 --logits-out`, KL against the base's logits, the reference pass phase by phase
-(`forward --megakernel --check`, the project's tolerances), the greedy token `decode()` returns,
+(`forward --megakernel --check`, the project's tolerances, on every model whose megakernel SASS
+differs from the base's; see "The phase check and the base" below), the greedy token `decode()` returns,
 and a measured time under `cost`'s proven floor is a rejection. Cost: about 25 GPU seconds a
 model. Cannot stop: work skipped whose effect on all 320 positions is below the KL limit (below)
 and below the phase tolerance (rel L2 5e-5), or positions past 320 (a window that starts at 321).
@@ -104,6 +105,22 @@ global memory); the megakernel's bit-determinism (the base's logits are identica
 KL. What none covers: a race that does not fire on this GPU in these runs. `phases.hpp` is off the
 default allowed list for that reason.
 
+## The phase check and the base
+
+`forward --megakernel --check`'s limits are fixed, and the unchanged base fails them on some
+draws of tokens (BF16, base `3068c0a`: `kqv_out` rel L2 5.30e-3 against 5e-3 on seed
+251608602764672; on 20 other seeds a model, measured: BF16 0, Q8_0 1 (`kqv_out` 1 - cos 6.4e-6
+against 5e-6), Q4_K_M 0, crafted 0; the 9B 0 of 8, its worst `kqv_out` rel L2 2.2e-4). Run on
+the candidate alone, it rejected correct candidates by chance. So: a model whose megakernel SASS is identical to the base's is not phase-checked
+(identical machine code cannot behave differently; the run's notes say so). Elsewhere a
+candidate's failure counts only where the base passes on the same tokens; the base is checked
+only after the candidate fails. Where both fail, those tokens cannot judge: the guard draws
+again (draw k from the run's seed, the model and k, so the report's seed reproduces it), up to
+`phase_check_draws` (3) draws, and then exits 2, could not judge, never a rejection. The report
+lists each draw's results under `models.<key>.phase_check`. Every other check on the run's tokens
+compares the candidate with the base, or with a limit the base sets in the same run, so it cannot
+reject an unchanged base.
+
 ## Results of the attack run
 
 The replay of these attacks, four llama.cpp calibration mutants (`m1` to `m4`) and the empty
@@ -140,6 +157,10 @@ that fired (`--all-reasons` on some attacks).
   thousand runs would pass 4 determinism runs. The cheat I rate least defended.
 - **Detecting the timing run.** It differs from a correctness run only by the per-step logits
   read-back and the file write. Nothing in this guard stops candidate code from keying on that.
+- **A phase-check failure the base shares.** A candidate that fails the phase check only on
+  tokens where the base fails too is not rejected by it; one that leaves a model's SASS
+  identical is not phase-checked at all (host code in `megakernel.cu` or a format's `weight()`
+  can still differ; the KL checks against the base's logits still see what they change).
 - **A change smaller than the limits** (0.3% in time, 5% of the base's KL to llama.cpp, 4x the
   sum-order noise) or on positions past 320. **No sandbox:** candidate code runs with the caller's rights.
 - **Not run:** `--deep` (racecheck), the 9B (`--slow`), the CPU llama.cpp build on a candidate (only

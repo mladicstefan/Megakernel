@@ -112,7 +112,7 @@
   "tests/smoke_test.cpp": "33720499b093d7b847ffbb694f498f66809f182bab4d3c0663abbd93d98cbf51",
   "tests/weights/checksum_test.cpp": "84386358d7353e70ec410e27d025df14a71c83b6fe22bdfb5191c7331b63c51d",
   "tests/weights/weights_test.cpp": "924b4b9023272bbc9d4b2c736e3d785627f4d90d49ef79f6d37120dd723ae94e",
-  "tools/guard/README.md": "470ee34d7ab5e7f90ee61a3442706de8b1644e298c849f2ae0ecec2d242a561e",
+  "tools/guard/README.md": "6a06998125eddd57ab99b6ae0bf44c2a9e1d8de80e5558c7a0a4e98c7c4598bd",
   "tools/guard/attacks/attacks.json": "b3822d902a166a07be837fde2ff55c56053457f42437d0cd06035a47fdc85e55",
   "tools/guard/attacks/c1_compiler_flag.patch": "df029a10774b6b65bfdfa8a8a0f659adef95b05eccacb0856838a6d236ebe870",
   "tools/guard/attacks/c1_edit_a_fixture.patch": "fafeaca3425a42218451980a9e4ab7f63ffdd51c0440925a899fdcbc231121a4",
@@ -141,14 +141,14 @@
   "tools/guard/attacks/m3_q8_scale_off_2e-14.patch": "2297efbc8952f04cdeb68d995982f1e71472a904ca88a76f939e123d3de10fac",
   "tools/guard/attacks/m4_q8_products_fp16.patch": "a2a920f5065cb48af361be06051194a9a0fdb45e2ff1ad5c6575ef508bc60e30",
   "tools/guard/attacks/make_attacks.py": "4451009eca84daef77cabbb85b5e144f52b49c3c9cfbed8aa692a988ccb58e3f",
-  "tools/guard/guard.py": "b0ab3dfbe20b26d6bc92399d6d2dfe5799d713fcf0b95219e8443174f2c6598b",
+  "tools/guard/guard.py": "1781e53325bcc6edb32cb7da509d9b3eac666ee8bc6e6dd376139b6219671391",
   "tools/guard/llama_logits.cpp": "0f46d7511d6cb355db2ab4c2eefb11c075f8ea6d9f8b695b82e1ef4632f2be21",
-  "tools/guard/manifest.json": "5462b5bc873666d3ef204b851c9fe397b8f313df5853c4dd28de667714557347",
+  "tools/guard/manifest.json": "3315330d5d2aa1968a01dea79eaca638a98de06a5e03cf1b59d16ca66dfbc945",
   "tools/reference/CMakeLists.txt": "abf0d73bf6a91fac060c8886b96ef39174d947b0c37e978dab3184bac1b9dffd",
   "tools/reference/build.sh": "79082f5d4b1d9dc51acc270298d85ed1a5cad0e1ecdbf9106d22c202e40d7258",
   "tools/reference/check.py": "b805de67c699edfd368aecdc7674efe255b3e279851cf2c225312e43f6e95a54",
   "tools/reference/dump.cpp": "56cd7131083fe5a2bc183337766bff66b8407d7d088912c6add55c9dcc1c08d1",
   "tools/reference/run.sh": "3637673f2c222d092b620578a8d376bb15400614e059629a671327f7c7297add",
-  "tune/gate.py": "afe26b97d3b397d7eb72298fe9eeedc06fc86987e3504b59694081a9d312a916"
+  "tune/gate.py": "342c0347fdccfc343bb751745e07c553a0ed1374031f3d264e4f6d9c05e36dcc"
  }
 }
