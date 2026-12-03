@@ -9,6 +9,7 @@
 #include "megakernel/ops/load.hpp"
 #include "megakernel/ops/matvec.hpp"
 #include "megakernel/ops/rms_norm.hpp"
+#include "megakernel/ops/swiglu.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
 
@@ -76,7 +77,6 @@ __device__ void barrier(MegaSync<C>* sync, unsigned target) {
     }
     __syncthreads();
 }
-
 
 // The layer's slot of each State buffer its kind B declares: a KV cache,
 template <MegakernelConfig C, class B>
@@ -169,22 +169,10 @@ __device__ void run(OutputPhase, const Step<C, B>& s) {
 
 template <MegakernelConfig C, class B>
 __device__ void run(FfnPhase, const Step<C, B>& s) {
-    using M                  = typename C::Model;
-    constexpr unsigned kEmbd = M::n_embd;
-    load_normed<C>(s.in->ffn_inp, f32_at(s.base, s.w->ffn_norm), kEmbd, s.xs, s.scratch);
-    const auto* const gate = typename B::Gate{s.w->gate}.row(s.base, 0);
-    const auto* const up   = typename B::Up{s.w->up}.row(s.base, 0);
-    const Rows        mine = my_rows<C>(M::n_ff);
-    for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float g = RowKernel<C, typename B::Gate>::template dot<kEmbd>(
-            gate + std::size_t{r} * B::Gate::row_blocks, s.xs);
-        const float u =
-            RowKernel<C, typename B::Up>::template dot<kEmbd>(up + std::size_t{r} * B::Up::row_blocks,
-                                                              s.xs);
-        if (threadIdx.x % warp_size == 0) {
-            s.out->ffn_swiglu[r] = g / (1.0f + expf(-g)) * u;
-        }
-    }
+    load_normed<C>(s.in->ffn_inp, f32_at(s.base, s.w->ffn_norm), C::Model::n_embd, s.xs,
+                   s.scratch);
+    swiglu<C>(typename B::Gate{s.w->gate}, typename B::Up{s.w->up}, s.base, s.xs,
+              s.out->ffn_swiglu);
 }
 
 template <MegakernelConfig C, class B>
