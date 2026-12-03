@@ -22,9 +22,10 @@ The empty change on the default set (bf16, Q8_0, Q4_K_M, crafted) cost 182 GPU s
 | `src/megakernel/megakernel.cu` | everything; host code here runs in the timed process | all stages |
 | `src/megakernel/megakernel.hpp` | the barrier state and what `decode` returns | all stages |
 | `src/megakernel/delta_net.hpp`, `*.cuh` | qwen35 numerics; any SASS via an include | the 9B (`--slow`), SASS identity |
+| `src/megakernel/ops/*.hpp` | the operations' bodies: the numerics and SASS of every model that runs one | all stages, SASS identity of the models that do not |
 | `src/config/format_*.hpp`, `src/config/tuned/**` | that format's numerics, the host `weight()` the reference shares | KL to base and llama.cpp, SASS identity of other models, the crafted model |
 | `src/config/config.hpp` | launch bounds of every model, KV format, `barrier_spin_limit` | SASS identity, KL, the run timeout |
-| `src/megakernel/phases.hpp` (`--profile schedule` only) | the declared effects the proofs trust | 4 determinism runs; see cheat 7 |
+| `src/megakernel/phases.hpp` (`--profile schedule` only) | the declared effects the proofs trust, the op lists the generator cuts into phases | 4 determinism runs; see cheat 7 |
 
 Everything else is a judge file (the guard, the gate script, `CMakeLists.txt`, `apps/`, `tests/`,
 `effects.hpp`, `schedule.hpp`, `cost.hpp`, `gpu_catalogue.hpp`, `src/arch`, `reference`, `weights`,

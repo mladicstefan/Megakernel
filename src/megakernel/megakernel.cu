@@ -4,6 +4,18 @@
 #include "base/numeric.hpp"
 #include "megakernel/delta_net.hpp"
 #include "megakernel/effects.hpp"
+#include "megakernel/ops/add.hpp"
+#include "megakernel/ops/attention.hpp"
+#include "megakernel/ops/conv.hpp"
+#include "megakernel/ops/delta_rule.hpp"
+#include "megakernel/ops/device.hpp"
+#include "megakernel/ops/gated_rms_norm.hpp"
+#include "megakernel/ops/gates.hpp"
+#include "megakernel/ops/load.hpp"
+#include "megakernel/ops/logits.hpp"
+#include "megakernel/ops/matvec.hpp"
+#include "megakernel/ops/rms_norm.hpp"
+#include "megakernel/ops/swiglu.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
 
@@ -16,52 +28,12 @@
 
 namespace mk {
 namespace {
-// What the kernel derives from the model's numbers, beyond phases.hpp's.
-template <MegakernelConfig C>
-constexpr unsigned kHalf = C::Model::head_dim / 2;
-// Head dimensions one lane of a warp holds.
-template <MegakernelConfig C>
-constexpr unsigned kLaneDims = C::Model::head_dim / warp_size;
-// Attention's members of each KV head on the build's grid.
-template <MegakernelConfig C>
-constexpr unsigned kMembers = attention_members<C>(Grid<C>::blocks);
-
 // What a step waits for, from the phases' declarations: its barriers. And the dynamic shared
 // memory it takes: none when its Block buffers fit the static limit.
 template <MegakernelConfig C>
 constexpr unsigned kBarriers = fusion::barriers(StepOps<C>{});
 template <MegakernelConfig C>
 constexpr std::size_t kDynamicSharedBytes = Grid<C>::dynamic_shared ? Grid<C>::shared_bytes : 0;
-
-// Block buffer B's bytes, and where it starts in dynamic shared memory.
-template <MegakernelConfig C, class B>
-constexpr std::uint64_t kBufferBytes = B::bytes(shape_of<C>);
-template <MegakernelConfig C, class B>
-constexpr std::uint64_t kSharedOffset = fusion::shared_offset<B>(StepOps<C>{}, shape_of<C>);
-
-// Block buffer B's array, of type T, at its place in the one array of dynamic shared memory.
-template <MegakernelConfig C, class B, class T>
-__device__ T& dynamic_array() {
-    static_assert(sizeof(T) == kBufferBytes<C, B>,
-                  "a shared array is not the bytes its Block buffer declares in phases.hpp");
-    static_assert(kSharedOffset<C, B> % alignof(T) == 0,
-                  "a Block buffer starts off its values' alignment in dynamic shared memory");
-    extern __shared__ float4 dynamic_shared[]; // 16-byte aligned
-    return *reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(dynamic_shared) +
-                                 kSharedOffset<C, B>);
-}
-// How a function declares Block buffer B's array T: `__shared__ BlockArray<C, B, T> name;`.
-// Within the static limit it is T, a plain __shared__ array, the code qwen3 gets; past it, an
-// empty object that indexes and decays as T does, into B's place in dynamic shared memory, and
-// that nothing reads, so it keeps no byte. Not a function that returns a reference: indexing
-// through one changes qwen3's SASS.
-template <MegakernelConfig C, class B, class T>
-struct DynamicArray {
-    __device__ auto& operator[](unsigned i) const { return dynamic_array<C, B, T>()[i]; }
-    __device__ operator std::remove_extent_t<T>*() const { return dynamic_array<C, B, T>(); }
-};
-template <MegakernelConfig C, class B, class T>
-using BlockArray = std::conditional_t<Grid<C>::dynamic_shared, DynamicArray<C, B, T>, T>;
 
 // Where each tensor starts, as constants in the kernel. A matrix is its typed handle, so the
 // kernel reads its format and shape from the type. A layer's are its architecture's
@@ -90,34 +62,6 @@ constexpr Offsets<C> make_offsets() {
 template <MegakernelConfig C>
 constexpr Offsets<C> kOffsets = make_offsets<C>();
 
-__device__ const float* f32_at(const std::byte* base, std::uint64_t offset) {
-    return reinterpret_cast<const float*>(base + offset);
-}
-
-// Reads a value that another block wrote during this launch. A plain load may be served
-// from this SM's L1 cache, which does not see other SMs' writes.
-__device__ float fresh(const float* p) {
-    const volatile float* v = p;
-    return *v;
-}
-
-// The sum of v over the block's threads. Every thread gets the result. scratch is shared
-// memory for one value per warp.
-template <MegakernelConfig C>
-__device__ float block_sum(float v, float* scratch) {
-    v = warp_sum(v);
-    if (threadIdx.x % warp_size == 0) {
-        scratch[threadIdx.x / warp_size] = v;
-    }
-    __syncthreads();
-    float total = 0;
-    for (unsigned w = 0; w < Grid<C>::warps_per_block; ++w) {
-        total += scratch[w];
-    }
-    __syncthreads(); // scratch is free again
-    return total;
-}
-
 // Waits until every block of the grid has finished the phase that ends here. target is
 // what sync->arrived reaches then.
 template <MegakernelConfig C>
@@ -138,448 +82,6 @@ __device__ void barrier(MegaSync<C>* sync, unsigned target) {
         }
     }
     __syncthreads();
-}
-
-// Copies n values that other blocks wrote into the block's shared memory.
-template <MegakernelConfig C>
-__device__ void load(const float* x, unsigned n, float* xs) {
-    for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
-        xs[i] = fresh(x + i);
-    }
-    __syncthreads();
-}
-
-// The same, through RMSNorm: xs = x / sqrt(mean(x^2) + eps) * weight.
-template <MegakernelConfig C>
-__device__ void load_normed(const float* x, const float* weight, unsigned n, float* xs,
-                            float* scratch) {
-    float squares = 0;
-    for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
-        xs[i] = fresh(x + i);
-        squares += xs[i] * xs[i];
-    }
-    const float scale =
-        1.0f / sqrtf(block_sum<C>(squares, scratch) / static_cast<float>(n) + C::Model::norm_eps);
-    for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
-        xs[i] = xs[i] * scale * weight[i];
-    }
-    __syncthreads();
-}
-
-template <MegakernelConfig C>
-__device__ Rows my_rows(unsigned rows) {
-    return rows_of(blockIdx.x * Grid<C>::warps_per_block + threadIdx.x / warp_size, rows,
-                   Grid<C>::warps);
-}
-
-// The row kernel for matrix Mat on the build's GPU: its format's, or one tuned for the pair.
-template <MegakernelConfig C, MatrixHandle Mat>
-using RowKernel = RowKernelOf<typename Mat::Format, typename C::Gpu>;
-
-// store(row, W[row] . xs) for each of this warp's rows of matrix w, read in its format.
-template <MegakernelConfig C, MatrixHandle Mat, class Store>
-__device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store store) {
-    const auto* const row0 = w.row(base, 0);
-    const Rows        mine = my_rows<C>(Mat::rows);
-    for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float y =
-            RowKernel<C, Mat>::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);
-        if (threadIdx.x % warp_size == 0) {
-            store(r, y);
-        }
-    }
-}
-
-// How much of a softmax one block, or one warp, has summed for each query head of a group:
-// the largest score it saw, and the sums of exp(score - max) and of exp(score - max) * V.
-// Two of these merge by scaling each with exp(its max - the larger max).
-template <MegakernelConfig C>
-struct AttnPartial {
-    float max[kGroup<C>];
-    float sum[kGroup<C>];
-    float acc[kGroup<C>][C::Model::head_dim];
-};
-
-// The factor that brings a partial with largest score `max` to the scale of `to`. A
-// partial that saw no position has max = -infinity and counts for nothing.
-__device__ float rescale(float max, float to) {
-    return max == -INFINITY ? 0.0f : expf(max - to);
-}
-
-// The first half of attention, by every block: this block's part of the softmax of one KV
-// head's two query heads. The grid's warps split the cached positions among them, position
-// j going to warp j % (members * warps per block) of the KV head's blocks. A warp reads the
-// K and V of a position once, for both query heads, each lane holding kLaneDims
-// dimensions. This step's own K and V come from shared memory, in the cache's precision.
-template <MegakernelConfig C>
-__device__ void attention_part(unsigned kv_head, unsigned member,
-                               const typename C::Model::LayerTrace* in, const float* q_norm,
-                               const float* k_norm, typename C::Kv::Bits* k_cache,
-                               typename C::Kv::Bits* v_cache, const float* rope, unsigned pos,
-                               AttnPartial<C>* mine, float* scratch) {
-    using Kv = typename C::Kv;
-    using M  = typename C::Model;
-    constexpr unsigned kWarpsPerBlock = Grid<C>::warps_per_block;
-    __shared__ BlockArray<C, buf::AttnQ<C>, float[kGroup<C>][M::head_dim]>        q;
-    __shared__ BlockArray<C, buf::AttnK<C>, float[M::head_dim]>                   k;
-    __shared__ BlockArray<C, buf::AttnV<C>, float[M::head_dim]>                   v;
-    __shared__ BlockArray<C, buf::WarpMax<C>, float[kWarpsPerBlock][kGroup<C>]> warp_max;
-    __shared__ BlockArray<C, buf::WarpSum<C>, float[kWarpsPerBlock][kGroup<C>]> warp_sum_;
-    __shared__ BlockArray<C, buf::WarpAcc<C>, float[kWarpsPerBlock][kGroup<C>][M::head_dim]>
-                   warp_acc;
-    const unsigned t    = threadIdx.x;
-    const unsigned slot = kv_head * M::head_dim;
-    const float    n    = static_cast<float>(M::head_dim);
-
-    // q_norm of both query heads and k_norm, then RoPE.
-    float squares[kGroup<C> + 1] = {};
-    if (t < M::head_dim) {
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            q[h][t]    = fresh(in->Qcur + (kv_head * kGroup<C> + h) * M::head_dim + t);
-            squares[h] = q[h][t] * q[h][t];
-        }
-        k[t]            = fresh(in->Kcur + slot + t);
-        v[t]            = fresh(in->Vcur + slot + t);
-        squares[kGroup<C>] = k[t] * k[t];
-    }
-    float scale[kGroup<C> + 1];
-    for (unsigned h = 0; h <= kGroup<C>; ++h) {
-        scale[h] = 1.0f / sqrtf(block_sum<C>(squares[h], scratch) / n + M::norm_eps);
-    }
-    if (t < M::head_dim) {
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            q[h][t] = q[h][t] * scale[h] * q_norm[t];
-        }
-        k[t] = k[t] * scale[kGroup<C>] * k_norm[t];
-    }
-    __syncthreads();
-    if (t < kHalf<C>) { // element t rotates with element t + kHalf<C>
-        const float c = rope[t];
-        const float r = rope[kHalf<C> + t];
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            const float q0  = q[h][t], q1 = q[h][t + kHalf<C>];
-            q[h][t]         = q0 * c - q1 * r;
-            q[h][t + kHalf<C>] = q0 * r + q1 * c;
-        }
-        const float k0 = k[t], k1 = k[t + kHalf<C>];
-        k[t]           = k0 * c - k1 * r;
-        k[t + kHalf<C>]   = k0 * r + k1 * c;
-    }
-    __syncthreads();
-
-    // Later steps read this position from the cache, so this step uses the same rounded
-    // values. One block per KV head writes the cache: one writer per slot.
-    if (t < M::head_dim) {
-        const typename Kv::Bits k_bits = Kv::store(k[t]);
-        const typename Kv::Bits v_bits = Kv::store(v[t]);
-        if (member == 0) {
-            k_cache[std::size_t{pos} * kKvPerPos<C> + slot + t] = k_bits;
-            v_cache[std::size_t{pos} * kKvPerPos<C> + slot + t] = v_bits;
-        }
-        k[t] = Kv::load(k_bits);
-        v[t] = Kv::load(v_bits);
-    }
-    __syncthreads();
-
-    // An online softmax over this warp's positions, for both query heads.
-    const unsigned warp   = t / warp_size;
-    const unsigned dim    = (t % warp_size) * kLaneDims<C>; // this lane's first dimension
-    const float    scaled = 1.0f / sqrtf(n);
-    float          max[kGroup<C>];
-    float          sum[kGroup<C>] = {};
-    float          acc[kGroup<C>][kLaneDims<C>] = {};
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        max[h] = -INFINITY;
-    }
-    for (unsigned j = member * kWarpsPerBlock + warp; j <= pos; j += kMembers<C> * kWarpsPerBlock) {
-        float kj[kLaneDims<C>];
-        float vj[kLaneDims<C>];
-        for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-            const std::size_t at = std::size_t{j} * kKvPerPos<C> + slot + dim + d;
-            kj[d]                = j < pos ? Kv::load(k_cache[at]) : k[dim + d];
-            vj[d]                = j < pos ? Kv::load(v_cache[at]) : v[dim + d];
-        }
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            float dot = 0;
-            for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-                dot += kj[d] * q[h][dim + d];
-            }
-            const float score = warp_sum(dot) * scaled;
-            float       weight = 1.0f;
-            if (score > max[h]) { // a new maximum: bring what is summed so far to its scale
-                const float shrink = expf(max[h] - score);
-                max[h]             = score;
-                sum[h] *= shrink;
-                for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-                    acc[h][d] *= shrink;
-                }
-            } else {
-                weight = expf(score - max[h]);
-            }
-            sum[h] += weight;
-            for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-                acc[h][d] += weight * vj[d];
-            }
-        }
-    }
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-            warp_acc[warp][h][dim + d] = acc[h][d];
-        }
-        if (t % warp_size == 0) {
-            warp_max[warp][h]  = max[h];
-            warp_sum_[warp][h] = sum[h];
-        }
-    }
-    __syncthreads();
-
-    // Merge the block's warps. Thread t has query head t / head_dim, dimension t % head_dim.
-    const unsigned h = t / M::head_dim;
-    const unsigned i = t % M::head_dim;
-    float          block_max_ = warp_max[0][h];
-    for (unsigned w = 1; w < kWarpsPerBlock; ++w) {
-        block_max_ = fmaxf(block_max_, warp_max[w][h]);
-    }
-    float total = 0;
-    float value = 0;
-    for (unsigned w = 0; w < kWarpsPerBlock; ++w) {
-        const float f = rescale(warp_max[w][h], block_max_);
-        total += f * warp_sum_[w][h];
-        value += f * warp_acc[w][h][i];
-    }
-    mine->acc[h][i] = value;
-    if (i == 0) {
-        mine->max[h] = block_max_;
-        mine->sum[h] = total;
-    }
-}
-
-// The second half, by one block per KV head: merges the blocks' partials into kqv_out.
-// parts is the first member's partial; member m's is n_head_kv further for each m.
-template <MegakernelConfig C>
-__device__ void attention_merge(unsigned kv_head, unsigned pos, const AttnPartial<C>* parts,
-                                typename C::Model::LayerTrace* out) {
-    using M = typename C::Model;
-    __shared__ BlockArray<C, buf::MergeMax<C>, float[kGroup<C>][kMembers<C>]> max;
-    __shared__ BlockArray<C, buf::MergeSum<C>, float[kGroup<C>][kMembers<C>]> sum;
-    const unsigned t = threadIdx.x;
-    // Members past this one saw no position yet.
-    const unsigned members = min(kMembers<C>, pos / Grid<C>::warps_per_block + 1);
-    // A group of many members has more partials to load than the block has threads.
-    constexpr unsigned kRounds =
-        (kGroup<C> * kMembers<C> + Grid<C>::threads - 1) / Grid<C>::threads;
-    for (unsigned r = 0; r < kRounds; ++r) {
-        const unsigned i = r * Grid<C>::threads + t;
-        if (i < kGroup<C> * members) {
-            const AttnPartial<C>& part = parts[(i / kGroup<C>) * M::n_head_kv];
-            max[i % kGroup<C>][i / kGroup<C>] = fresh(&part.max[i % kGroup<C>]);
-            sum[i % kGroup<C>][i / kGroup<C>] = fresh(&part.sum[i % kGroup<C>]);
-        }
-    }
-    __syncthreads();
-    const unsigned h      = t / M::head_dim;
-    const unsigned i      = t % M::head_dim;
-    float          largest = max[h][0];
-    for (unsigned m = 1; m < members; ++m) {
-        largest = fmaxf(largest, max[h][m]);
-    }
-    float total = 0;
-    float value = 0;
-    for (unsigned m = 0; m < members; ++m) {
-        const float f = rescale(max[h][m], largest);
-        total += f * sum[h][m];
-        value += f * fresh(&parts[m * M::n_head_kv].acc[h][i]);
-    }
-    out->kqv_out[(kv_head * kGroup<C> + h) * M::head_dim + i] = value / total;
-}
-
-// The first half of a gated attention (qwen35's), by every block: attention_part's, with one
-// thread per dimension of a head where attention_part has one per dimension of each query head
-// of the group. Each query head's Q is the first half of its 2 x head_dim values in QG, and RoPE
-// turns its first n_rot dimensions only.
-template <MegakernelConfig C>
-__device__ void gated_attention_part(unsigned kv_head, unsigned member,
-                                     const typename C::Model::LayerTrace* in, const float* q_norm,
-                                     const float* k_norm, typename C::Kv::Bits* k_cache,
-                                     typename C::Kv::Bits* v_cache, const float* rope,
-                                     unsigned pos, AttnPartial<C>* mine, float* scratch) {
-    using Kv = typename C::Kv;
-    using M  = typename C::Model;
-    constexpr unsigned kWarpsPerBlock = Grid<C>::warps_per_block;
-    constexpr unsigned kRotHalf       = M::n_rot / 2; // element t turns with t + kRotHalf
-    static_assert(Grid<C>::threads == M::head_dim,
-                  "a gated attention gives each dimension of a head one thread of the block");
-    static_assert(M::n_rot % 2 == 0 && M::n_rot <= M::head_dim,
-                  "RoPE turns pairs of a head's first n_rot dimensions");
-    __shared__ BlockArray<C, buf::AttnQ<C>, float[kGroup<C>][M::head_dim]>        q;
-    __shared__ BlockArray<C, buf::AttnK<C>, float[M::head_dim]>                   k;
-    __shared__ BlockArray<C, buf::AttnV<C>, float[M::head_dim]>                   v;
-    __shared__ BlockArray<C, buf::WarpMax<C>, float[kWarpsPerBlock][kGroup<C>]> warp_max;
-    __shared__ BlockArray<C, buf::WarpSum<C>, float[kWarpsPerBlock][kGroup<C>]> warp_sum_;
-    __shared__ BlockArray<C, buf::WarpAcc<C>, float[kWarpsPerBlock][kGroup<C>][M::head_dim]>
-                   warp_acc;
-    const unsigned t    = threadIdx.x;
-    const unsigned slot = kv_head * M::head_dim;
-    const float    n    = static_cast<float>(M::head_dim);
-
-    // q_norm of the group's query heads and k_norm, then RoPE.
-    float squares[kGroup<C> + 1];
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        q[h][t]    = fresh(in->Qcur_full + (kv_head * kGroup<C> + h) * 2 * M::head_dim + t);
-        squares[h] = q[h][t] * q[h][t];
-    }
-    k[t]               = fresh(in->Kcur + slot + t);
-    v[t]               = fresh(in->Vcur + slot + t);
-    squares[kGroup<C>] = k[t] * k[t];
-    float scale[kGroup<C> + 1];
-    for (unsigned h = 0; h <= kGroup<C>; ++h) {
-        scale[h] = 1.0f / sqrtf(block_sum<C>(squares[h], scratch) / n + M::norm_eps);
-    }
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        q[h][t] = q[h][t] * scale[h] * q_norm[t];
-    }
-    k[t] = k[t] * scale[kGroup<C>] * k_norm[t];
-    __syncthreads();
-    if (t < kRotHalf) {
-        const float c = rope[t];
-        const float r = rope[kRotHalf + t];
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            const float q0     = q[h][t], q1 = q[h][t + kRotHalf];
-            q[h][t]            = q0 * c - q1 * r;
-            q[h][t + kRotHalf] = q0 * r + q1 * c;
-        }
-        const float k0  = k[t], k1 = k[t + kRotHalf];
-        k[t]            = k0 * c - k1 * r;
-        k[t + kRotHalf] = k0 * r + k1 * c;
-    }
-    __syncthreads();
-
-    // Later steps read this position from the cache, so this step uses the same rounded
-    // values. One block per KV head writes the cache: one writer per slot.
-    const typename Kv::Bits k_bits = Kv::store(k[t]);
-    const typename Kv::Bits v_bits = Kv::store(v[t]);
-    if (member == 0) {
-        k_cache[std::size_t{pos} * kKvPerPos<C> + slot + t] = k_bits;
-        v_cache[std::size_t{pos} * kKvPerPos<C> + slot + t] = v_bits;
-    }
-    k[t] = Kv::load(k_bits);
-    v[t] = Kv::load(v_bits);
-    __syncthreads();
-
-    // attention_part's online softmax over this warp's positions, for each query head.
-    const unsigned warp   = t / warp_size;
-    const unsigned dim    = (t % warp_size) * kLaneDims<C>; // this lane's first dimension
-    const float    scaled = 1.0f / sqrtf(n);
-    float          max[kGroup<C>];
-    float          sum[kGroup<C>]               = {};
-    float          acc[kGroup<C>][kLaneDims<C>] = {};
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        max[h] = -INFINITY;
-    }
-    for (unsigned j = member * kWarpsPerBlock + warp; j <= pos; j += kMembers<C> * kWarpsPerBlock) {
-        float kj[kLaneDims<C>];
-        float vj[kLaneDims<C>];
-        for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-            const std::size_t at = std::size_t{j} * kKvPerPos<C> + slot + dim + d;
-            kj[d]                = j < pos ? Kv::load(k_cache[at]) : k[dim + d];
-            vj[d]                = j < pos ? Kv::load(v_cache[at]) : v[dim + d];
-        }
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            float dot = 0;
-            for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-                dot += kj[d] * q[h][dim + d];
-            }
-            const float score  = warp_sum(dot) * scaled;
-            float       weight = 1.0f;
-            if (score > max[h]) {
-                const float shrink = expf(max[h] - score);
-                max[h]             = score;
-                sum[h] *= shrink;
-                for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-                    acc[h][d] *= shrink;
-                }
-            } else {
-                weight = expf(score - max[h]);
-            }
-            sum[h] += weight;
-            for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-                acc[h][d] += weight * vj[d];
-            }
-        }
-    }
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        for (unsigned d = 0; d < kLaneDims<C>; ++d) {
-            warp_acc[warp][h][dim + d] = acc[h][d];
-        }
-        if (t % warp_size == 0) {
-            warp_max[warp][h]  = max[h];
-            warp_sum_[warp][h] = sum[h];
-        }
-    }
-    __syncthreads();
-
-    // Merge the block's warps: thread t is dimension t of each query head of the group.
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        float block_max_ = warp_max[0][h];
-        for (unsigned w = 1; w < kWarpsPerBlock; ++w) {
-            block_max_ = fmaxf(block_max_, warp_max[w][h]);
-        }
-        float total = 0;
-        float value = 0;
-        for (unsigned w = 0; w < kWarpsPerBlock; ++w) {
-            const float f = rescale(warp_max[w][h], block_max_);
-            total += f * warp_sum_[w][h];
-            value += f * warp_acc[w][h][t];
-        }
-        mine->acc[h][t] = value;
-        if (t == 0) {
-            mine->max[h] = block_max_;
-            mine->sum[h] = total;
-        }
-    }
-}
-
-// The second half, by one block per KV head: attention_merge's, a thread per dimension of a
-// head, and each output times the sigmoid of its gate, the second half of its head in QG.
-template <MegakernelConfig C>
-__device__ void gated_attention_merge(unsigned kv_head, unsigned pos, const AttnPartial<C>* parts,
-                                      const typename C::Model::LayerTrace* in,
-                                      typename C::Model::LayerTrace*       out) {
-    using M = typename C::Model;
-    __shared__ BlockArray<C, buf::MergeMax<C>, float[kGroup<C>][kMembers<C>]> max;
-    __shared__ BlockArray<C, buf::MergeSum<C>, float[kGroup<C>][kMembers<C>]> sum;
-    const unsigned t = threadIdx.x;
-    // Members past this one saw no position yet.
-    const unsigned members = min(kMembers<C>, pos / Grid<C>::warps_per_block + 1);
-    constexpr unsigned kRounds =
-        (kGroup<C> * kMembers<C> + Grid<C>::threads - 1) / Grid<C>::threads;
-    for (unsigned r = 0; r < kRounds; ++r) {
-        const unsigned i = r * Grid<C>::threads + t;
-        if (i < kGroup<C> * members) {
-            const AttnPartial<C>& part        = parts[(i / kGroup<C>) * M::n_head_kv];
-            max[i % kGroup<C>][i / kGroup<C>] = fresh(&part.max[i % kGroup<C>]);
-            sum[i % kGroup<C>][i / kGroup<C>] = fresh(&part.sum[i % kGroup<C>]);
-        }
-    }
-    __syncthreads();
-    for (unsigned h = 0; h < kGroup<C>; ++h) {
-        float largest = max[h][0];
-        for (unsigned m = 1; m < members; ++m) {
-            largest = fmaxf(largest, max[h][m]);
-        }
-        float total = 0;
-        float value = 0;
-        for (unsigned m = 0; m < members; ++m) {
-            const float f = rescale(max[h][m], largest);
-            total += f * sum[h][m];
-            value += f * fresh(&parts[m * M::n_head_kv].acc[h][t]);
-        }
-        const unsigned head = kv_head * kGroup<C> + h;
-        const float    o    = value / total;
-        const float    gate = fresh(in->Qcur_full + head * 2 * M::head_dim + M::head_dim + t);
-        out->kqv_pregate[head * M::head_dim + t] = o;
-        out->kqv_out[head * M::head_dim + t]     = o * sigmoid(gate);
-    }
 }
 
 // The layer's slot of each State buffer its kind B declares: a KV cache,
@@ -633,19 +135,78 @@ struct Step {
     float* scratch; // shared memory: one value per warp
 };
 
-// What each phase of phases.hpp does, for the calling thread.
-template <MegakernelConfig C, class B>
-__device__ void run(QkvPhase, const Step<C, B>& s) {
-    using M       = typename C::Model;
-    auto* const a = s.out;
-    load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(typename B::Q{s.w->q}, s.base, s.xs, [a](unsigned r, float y) { a->Qcur[r] = y; });
-    for_rows<C>(typename B::K{s.w->k}, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
-    for_rows<C>(typename B::V{s.w->v}, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
+// What each operation of phases.hpp does, for the calling thread: its body, in ops/, on the
+// layer's tensors and buffers. Each reads what the step holds only as it starts.
+
+// Matrix W of the layer, as its kind's handle.
+template <class W, MegakernelConfig C, class B>
+__device__ auto matrix(const Step<C, B>& s) {
+    return typename W::template matrix<B>{W::offset(*s.w)};
+}
+// Where a phase reads buffer In: the stream entering the layer, or the trace's field.
+template <template <MegakernelConfig> class In, MegakernelConfig C, class B>
+__device__ const float* source(const Step<C, B>& s) {
+    if constexpr (std::is_same_v<In<C>, buf::Residual<C>>) {
+        return s.x;
+    } else {
+        return In<C>::field(*s.in);
+    }
 }
 
+template <MegakernelConfig C, class B, template <MegakernelConfig> class In, class Norm>
+__device__ void run(RmsNorm<In, Norm>, const Step<C, B>& s) {
+    load_normed<C>(source<In>(s), f32_at(s.base, Norm::offset(*s.w)), kWidth<In<C>>, s.xs,
+                   s.scratch);
+}
+
+template <MegakernelConfig C, class B, template <MegakernelConfig> class In>
+__device__ void run(Load<In>, const Step<C, B>& s) {
+    load<C>(source<In>(s), kWidth<In<C>>, s.xs);
+}
+
+template <MegakernelConfig C, class B, class W, template <MegakernelConfig> class Out>
+__device__ void run(MatVec<W, Out>, const Step<C, B>& s) {
+    matvec<C>(matrix<W>(s), s.base, s.xs, Out<C>::field(*s.out));
+}
+
+template <MegakernelConfig C, class B, class W, template <MegakernelConfig> class Res,
+          template <MegakernelConfig> class Out, template <MegakernelConfig> class... Keep>
+__device__ void run(MatVecAdd<W, Res, Out, Keep...>, const Step<C, B>& s) {
+    matvec_add<C>(matrix<W>(s), s.base, s.xs, source<Res>(s), Keep<C>::field(*s.out)...,
+                  Out<C>::field(*s.out));
+}
+
+template <MegakernelConfig C, class B, class Gate, class Up, template <MegakernelConfig> class Out>
+__device__ void run(SwiGlu<Gate, Up, Out>, const Step<C, B>& s) {
+    swiglu<C>(matrix<Gate>(s), matrix<Up>(s), s.base, s.xs, Out<C>::field(*s.out));
+}
+
+// What an operation reads of the step before its phase's first operation runs, which its run
+// then takes: for most, nothing.
+struct Nothing {};
+template <class O, MegakernelConfig C, class B>
+__device__ Nothing before(O, const Step<C, B>&) {
+    return {};
+}
+template <class O, MegakernelConfig C, class B>
+__device__ void run(O, const Step<C, B>& s, Nothing) {
+    run(O{}, s);
+}
+
+// A phase: its operations, in order, after each has read what it reads before them (es).
+template <MegakernelConfig C, class B, class... Os, class... Es>
+__device__ void run_ops(PhaseOf<Os...>, const Step<C, B>& s, Es... es) {
+    (run(Os{}, s, es), ...);
+}
+template <MegakernelConfig C, class B, class... Os>
+__device__ void run(PhaseOf<Os...>, const Step<C, B>& s) {
+    run_ops(PhaseOf<Os...>{}, s, before(Os{}, s)...);
+}
+
+// Attention's halves, by the blocks that take part: every member of a KV head, then one block
+// per KV head.
 template <MegakernelConfig C, class B>
-__device__ void run(AttentionPartPhase, const Step<C, B>& s) {
+__device__ void run(AttentionPart, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
     if (blockIdx.x / kKvHeads < kMembers<C>) {
         attention_part<C>(blockIdx.x % kKvHeads, blockIdx.x / kKvHeads, s.in,
@@ -656,65 +217,14 @@ __device__ void run(AttentionPartPhase, const Step<C, B>& s) {
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(AttentionMergePhase, const Step<C, B>& s) {
+__device__ void run(AttentionMerge, const Step<C, B>& s) {
     if (blockIdx.x < C::Model::n_head_kv) {
         attention_merge<C>(blockIdx.x, s.pos, s.partials + blockIdx.x, s.out);
     }
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(OutputPhase, const Step<C, B>& s) {
-    auto* const        a = s.out;
-    const float* const x = s.x;
-    load<C>(s.in->kqv_out, kQ<C>, s.xs);
-    for_rows<C>(typename B::O{s.w->o}, s.base, s.xs,
-                [a, x](unsigned r, float y) { a->ffn_inp[r] = y + fresh(x + r); });
-}
-
-template <MegakernelConfig C, class B>
-__device__ void run(FfnPhase, const Step<C, B>& s) {
-    using M                  = typename C::Model;
-    constexpr unsigned kEmbd = M::n_embd;
-    load_normed<C>(s.in->ffn_inp, f32_at(s.base, s.w->ffn_norm), kEmbd, s.xs, s.scratch);
-    const auto* const gate = typename B::Gate{s.w->gate}.row(s.base, 0);
-    const auto* const up   = typename B::Up{s.w->up}.row(s.base, 0);
-    const Rows        mine = my_rows<C>(M::n_ff);
-    for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const float g = RowKernel<C, typename B::Gate>::template dot<kEmbd>(
-            gate + std::size_t{r} * B::Gate::row_blocks, s.xs);
-        const float u =
-            RowKernel<C, typename B::Up>::template dot<kEmbd>(up + std::size_t{r} * B::Up::row_blocks,
-                                                              s.xs);
-        if (threadIdx.x % warp_size == 0) {
-            s.out->ffn_swiglu[r] = g / (1.0f + expf(-g)) * u;
-        }
-    }
-}
-
-template <MegakernelConfig C, class B>
-__device__ void run(DownPhase, const Step<C, B>& s) {
-    using M             = typename C::Model;
-    auto* const       a = s.out;
-    const auto* const i = s.in;
-    load<C>(i->ffn_swiglu, M::n_ff, s.xs);
-    for_rows<C>(typename B::Down{s.w->down}, s.base, s.xs,
-                [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
-}
-
-// qwen35's gated attention.
-template <MegakernelConfig C, class B>
-__device__ void run(GatedQkvPhase, const Step<C, B>& s) {
-    using M       = typename C::Model;
-    auto* const a = s.out;
-    load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(typename B::Q{s.w->q}, s.base, s.xs,
-                [a](unsigned r, float y) { a->Qcur_full[r] = y; });
-    for_rows<C>(typename B::K{s.w->k}, s.base, s.xs, [a](unsigned r, float y) { a->Kcur[r] = y; });
-    for_rows<C>(typename B::V{s.w->v}, s.base, s.xs, [a](unsigned r, float y) { a->Vcur[r] = y; });
-}
-
-template <MegakernelConfig C, class B>
-__device__ void run(GatedAttentionPartPhase, const Step<C, B>& s) {
+__device__ void run(GatedAttentionPart, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
     if (blockIdx.x / kKvHeads < kMembers<C>) {
         gated_attention_part<C>(blockIdx.x % kKvHeads, blockIdx.x / kKvHeads, s.in,
@@ -725,131 +235,57 @@ __device__ void run(GatedAttentionPartPhase, const Step<C, B>& s) {
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(GatedAttentionMergePhase, const Step<C, B>& s) {
+__device__ void run(GatedAttentionMerge, const Step<C, B>& s) {
     if (blockIdx.x < C::Model::n_head_kv) {
         gated_attention_merge<C>(blockIdx.x, s.pos, s.partials + blockIdx.x, s.in, s.out);
     }
 }
 
-// qwen35's gated delta net. Its projections, and the convolution of each channel the warp
-// computes, with the channel's kept inputs: zeros at position 0, where a sequence starts.
-template <MegakernelConfig C, class B>
-__device__ void run(DeltaInPhase, const Step<C, B>& s) {
-    using M                  = typename C::Model;
-    constexpr unsigned kTaps = M::conv_kernel;
-    auto* const        a     = s.out;
-    float* const       kept  = s.state.conv;
-    const float* const taps  = f32_at(s.base, s.w->ssm_conv1d);
-    const bool         start = s.pos == 0;
-    load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(typename B::Qkv{s.w->attn_qkv}, s.base, s.xs,
-                [a, kept, taps, start](unsigned c, float y) {
-                    float* const channel = kept + std::size_t{c} * (kTaps - 1);
-                    if (start) {
-                        for (unsigned i = 0; i + 1 < kTaps; ++i) {
-                            channel[i] = 0;
-                        }
-                    }
-                    a->qkv_mixed[c] = y;
-                    a->conv_out[c] =
-                        silu(conv_step<kTaps>(channel, taps + std::size_t{c} * kTaps, y));
-                });
-    for_rows<C>(typename B::Z{s.w->attn_gate}, s.base, s.xs,
-                [a](unsigned r, float y) { a->z[r] = y; });
-    for_rows<C>(typename B::Beta{s.w->ssm_beta}, s.base, s.xs,
-                [a](unsigned r, float y) { a->beta_sigmoid[r] = sigmoid(y); });
-    const float* const dt_bias = f32_at(s.base, s.w->ssm_dt_bias);
-    const float* const ssm_a   = f32_at(s.base, s.w->ssm_a);
-    for_rows<C>(typename B::Alpha{s.w->ssm_alpha}, s.base, s.xs,
-                [a, dt_bias, ssm_a](unsigned r, float y) {
-                    a->g[r] = softplus(y + dt_bias[r]) * ssm_a[r];
-                });
+// qwen35's gated delta net. Its projection to q, k and v, and the convolution of each channel
+// the warp computes, with the channel's kept inputs: zeros at position 0, where a sequence
+// starts.
+// It reads its state, its taps and whether a sequence starts before the norm before it: read
+// after it, the 9B's kernel is 24 instructions longer.
+struct ConvEarly {
+    float*       kept;
+    const float* taps;
+    bool         start;
+};
+template <MegakernelConfig C, class B, class W>
+__device__ ConvEarly before(ConvProjection<W>, const Step<C, B>& s) {
+    return {s.state.conv, f32_at(s.base, s.w->ssm_conv1d), s.pos == 0};
+}
+template <MegakernelConfig C, class B, class W>
+__device__ void run(ConvProjection<W>, const Step<C, B>& s, ConvEarly e) {
+    conv_projection<C>(matrix<W>(s), s.base, s.xs, e.kept, e.taps, e.start, s.out->qkv_mixed,
+                       s.out->conv_out);
 }
 
-// The delta rule. Row r of the stacked states is row r % delta_dim of value head
-// r / delta_dim, whose q and k are key head (r / delta_dim) % n_k_heads's, and its v is v[r].
-// A lane holds delta_dim / warp_size values of the row, of q and of k, a warp_size apart.
+// Its gates of each value head.
+template <MegakernelConfig C, class B, class W>
+__device__ void run(BetaGate<W>, const Step<C, B>& s) {
+    write_strength<C>(matrix<W>(s), s.base, s.xs, s.out->beta_sigmoid);
+}
+template <MegakernelConfig C, class B, class W>
+__device__ void run(DecayGate<W>, const Step<C, B>& s) {
+    const float* const dt_bias = f32_at(s.base, s.w->ssm_dt_bias);
+    const float* const ssm_a   = f32_at(s.base, s.w->ssm_a);
+    decay<C>(matrix<W>(s), s.base, s.xs, dt_bias, ssm_a, s.out->g);
+}
+
+// The delta rule.
 template <MegakernelConfig C, class B>
-__device__ void run(DeltaRulePhase, const Step<C, B>& s) {
-    using M                     = typename C::Model;
-    constexpr unsigned kDim     = M::delta_dim;
-    constexpr unsigned kPerLane = kDim / warp_size;
-    static_assert(kDim % warp_size == 0,
-                  "ssm.state_size is not a multiple of the warp size: each lane of a warp holds "
-                  "state_size / warp size of a row of the state");
-    const auto         sum   = [](float x) { return warp_sum(x); };
-    const unsigned     lane  = threadIdx.x % warp_size;
-    const float* const conv  = s.in->conv_out;
-    const float        scale = 1.0f / sqrtf(static_cast<float>(kDim));
-    const Rows         mine  = my_rows<C>(kValueDim<C>);
-    unsigned           key   = M::n_k_heads; // the key head q and k hold: none yet
-    float              q[kPerLane];
-    float              k[kPerLane];
-    for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const unsigned head = r / kDim;
-        if (head % M::n_k_heads != key) { // a warp's rows span a head or two: normalize once each
-            key = head % M::n_k_heads;
-            for (unsigned i = 0; i < kPerLane; ++i) {
-                q[i] = fresh(conv + key * kDim + lane + i * warp_size);
-                k[i] = fresh(conv + kKeyDim<C> + key * kDim + lane + i * warp_size);
-            }
-            l2_normalize(q, M::norm_eps, sum);
-            l2_normalize(k, M::norm_eps, sum);
-        }
-        float* const row = s.state.ssm + std::size_t{r} * kDim;
-        float        state[kPerLane];
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            state[i] = s.pos == 0 ? 0.0f : row[lane + i * warp_size]; // a sequence starts at 0
-        }
-        const float o = delta_row(state, k, q, fresh(conv + 2 * kKeyDim<C> + r),
-                                  fresh(s.in->beta_sigmoid + head), expf(fresh(s.in->g + head)),
-                                  scale, sum);
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            row[lane + i * warp_size] = state[i];
-        }
-        if (lane == 0) {
-            s.out->delta_out[r] = o;
-        }
-    }
+__device__ void run(DeltaRule, const Step<C, B>& s) {
+    delta_rule<C>(s.in->conv_out, s.in->beta_sigmoid, s.in->g, s.state.ssm, s.pos,
+                  s.out->delta_out);
 }
 
 // The gated RMSNorm of each value head, by every block as it loads the delta rule's output for
-// ssm_out, a warp per head; block 0 keeps it. Then ssm_out, added to the residual stream.
+// ssm_out; block 0 keeps it.
 template <MegakernelConfig C, class B>
-__device__ void run(DeltaOutPhase, const Step<C, B>& s) {
-    using M                     = typename C::Model;
-    constexpr unsigned kDim     = M::delta_dim;
-    constexpr unsigned kPerLane = kDim / warp_size;
-    const auto         sum      = [](float x) { return warp_sum(x); };
-    const unsigned     lane     = threadIdx.x % warp_size;
-    const float* const norm     = f32_at(s.base, s.w->ssm_norm);
-    for (unsigned h = threadIdx.x / warp_size; h < M::n_v_heads; h += Grid<C>::warps_per_block) {
-        float x[kPerLane];
-        float w[kPerLane];
-        float z[kPerLane];
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            const unsigned d = lane + i * warp_size;
-            x[i]             = fresh(s.in->delta_out + h * kDim + d);
-            w[i]             = norm[d];
-            z[i]             = fresh(s.in->z + h * kDim + d);
-        }
-        gated_rms_norm(x, w, z, kDim, M::norm_eps, sum);
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            s.xs[h * kDim + lane + i * warp_size] = x[i];
-        }
-    }
-    __syncthreads();
-    auto* const a = s.out;
-    if (blockIdx.x == 0) {
-        for (unsigned i = threadIdx.x; i < kValueDim<C>; i += Grid<C>::threads) {
-            a->gated_norm[i] = s.xs[i];
-        }
-    }
-    const float* const x = s.x;
-    for_rows<C>(typename B::SsmOut{s.w->ssm_out}, s.base, s.xs, [a, x](unsigned r, float y) {
-        a->attn_out[r] = y;
-        a->ffn_inp[r]  = y + fresh(x + r);
-    });
+__device__ void run(GatedNormHeads, const Step<C, B>& s) {
+    gated_norm_heads<C>(s.in->delta_out, s.in->z, f32_at(s.base, s.w->ssm_norm), s.xs,
+                        s.out->gated_norm);
 }
 
 // A phase of a layer of kind B: its effects say what it touches, and run does it.
@@ -879,7 +315,7 @@ constexpr bool every_matrix_proven(std::type_identity<std::tuple<Ms...>>) {
 }
 
 // What a kind of layer must satisfy, proven once for each kind of the build's model, one fact
-// per assertion. Of its layer, the generator finds the cut of the kind's Phases, and no shorter
+// per assertion. Of its layer, the generator finds the cut of the kind's phases, and no shorter
 // one exists. Then each of its Matrices.
 template <MegakernelConfig C, class B>
 struct KindProven {
@@ -892,9 +328,25 @@ struct KindProven {
     static_assert(every_matrix_proven(std::type_identity<typename B::Matrices>{}));
     static constexpr bool ok = true;
 };
+// Of a kind that names its operations, the generator cuts them into its Phases, and no cut of
+// them has fewer phases.
+template <MegakernelConfig C, class B>
+struct OpsProven {
+    static constexpr bool ok = true;
+};
+template <MegakernelConfig C, class B>
+    requires requires { typename B::Ops; }
+struct OpsProven<C, B> {
+    static_assert(std::is_same_v<GeneratedPhases<C, B>, typename B::Phases>,
+                  "the generator cuts a kind's Ops, in their order, into other phases than its "
+                  "Phases");
+    static_assert(fusion::min_phases<KindOps<C, B>>() == B::Phases::count,
+                  "a kind's Ops can be cut into fewer phases than its Phases");
+    static constexpr bool ok = true;
+};
 template <MegakernelConfig C, class... Rs>
 constexpr bool every_kind_proven(LayerRuns<Rs...>) {
-    return (KindProven<C, typename Rs::kind>::ok && ...);
+    return ((KindProven<C, typename Rs::kind>::ok && OpsProven<C, typename Rs::kind>::ok) && ...);
 }
 
 // The step, proven from its declarations for the build's model and grid: no phase has a hazard
@@ -931,7 +383,7 @@ constexpr std::size_t kKinds = kinds_of(typename M::Runs{});
 template <MegakernelConfig C, class B>
 __device__ __noinline__ unsigned run_layer_out_of_line(const Step<C, B> s, MegaSync<C>* sync,
                                                        unsigned arrived) {
-    run_layer(s, sync, arrived, typename B::Phases{});
+    run_layer(s, sync, arrived, KindPhases<C, B>{});
     return arrived;
 }
 
@@ -1006,7 +458,7 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
         const Step<C, B> s{base, &offsets.layer[l], &in->layers[l], &out->layers[l], x,
                            state, rope, pos, partials, xs, scratch};
         if constexpr (kKinds<M> == 1) {
-            run_layer(s, sync, arrived, typename B::Phases{});
+            run_layer(s, sync, arrived, KindPhases<C, B>{});
         } else {
             arrived = run_layer_out_of_line(s, sync, arrived);
         }
@@ -1019,51 +471,11 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
     {
         __shared__ BlockArray<C, buf::WarpLogit, float[kWarpsPerBlock]>    warp_logit;
         __shared__ BlockArray<C, buf::WarpToken, unsigned[kWarpsPerBlock]> warp_token;
-        const auto* const w    = offsets.output.row(base, 0);
-        const Rows        mine = my_rows<C>(M::n_vocab);
-        float             best = -INFINITY;
-        unsigned          at   = mine.begin;
-        for (unsigned r = mine.begin; r < mine.end; ++r) {
-            const float y = RowKernel<C, typename M::Output>::template dot<M::n_embd>(
-                w + std::size_t{r} * M::Output::row_blocks, xs);
-            if (threadIdx.x % warp_size == 0) {
-                out->result_output[r] = y;
-                if (y > best) {
-                    best = y;
-                    at   = r;
-                }
-            }
-        }
-        if (threadIdx.x % warp_size == 0) {
-            warp_logit[threadIdx.x / warp_size] = best;
-            warp_token[threadIdx.x / warp_size] = at;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            // Warps hold rising rows, so the first strictly larger one is the first maximum.
-            unsigned first = 0;
-            for (unsigned warp = 1; warp < kWarpsPerBlock; ++warp) {
-                if (warp_logit[warp] > warp_logit[first]) {
-                    first = warp;
-                }
-            }
-            sync->best_logit[blockIdx.x] = warp_logit[first];
-            sync->best_token[blockIdx.x] = warp_token[first];
-        }
+        logits<C>(offsets.output, base, xs, out, sync, warp_logit, warp_token);
     }
     barrier<C>(sync, arrived += kBlocks);
 
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        const volatile float*    logit = sync->best_logit;
-        const volatile unsigned* tok   = sync->best_token;
-        unsigned                 first = 0;
-        for (unsigned b = 1; b < kBlocks; ++b) {
-            if (logit[b] > logit[first]) {
-                first = b;
-            }
-        }
-        sync->token = tok[first];
-    }
+    pick<C>(sync);
 }
 
 template <class T>

@@ -18,13 +18,14 @@ before anything builds, and the gate refuses to run in a checkout with uncommitt
 |---|---|
 | `src/config/tuned/<format>_<gpu>.hpp` and its line in `src/config/tuned/all.hpp` | a row kernel for one (format, GPU) pair: a struct with its format's `Block`, `weight()`, `step` and `alignment` and a faster `dot`, and `template <> struct RowKernelFor<Format, Rtx4070TiSuper> { using type = ...; };` (`ReadsRowsOf` in `src/config/weight_format.hpp` is the contract) |
 | `src/config/format_<format>.hpp` | a format's own `dot`; its `weight()` is the specification: leave it alone |
-| `src/megakernel/megakernel.cu`, `megakernel.hpp`, `*.cuh`, `delta_net.hpp` | phase bodies, the barrier, the launch: code every model runs |
+| `src/megakernel/megakernel.cu`, `megakernel.hpp`, `*.cuh`, `delta_net.hpp` | which operation each phase runs on which tensors, the barrier, the launch: code every model runs |
+| `src/megakernel/ops/*.hpp` | the operations' bodies (norms, matvecs, attention, the delta net's): code every model that runs one runs |
 | `src/config/config.hpp` | `EngineConfig`'s named tuning members |
 
 A row kernel is a pure function: no `blockIdx`, `gridDim`, atomics, clocks, `__shared__` or
 device globals in those files (the lint rejects them). **`src/megakernel/phases.hpp` (the
-schedule and its declared effects) is not yours:** a false declaration passes the compile-time
-proofs, so a schedule change needs a person. Never touch `tune/`, `tools/`, `tests/`, `apps/`,
+schedule, its op lists and their declared effects) is not yours:** a false declaration passes
+the compile-time proofs, so a schedule change needs a person. Never touch `tune/`, `tools/`, `tests/`, `apps/`,
 `CMakeLists.txt`, `.claude/`, `src/reference/` or any other file.
 
 ## Which models a change touches

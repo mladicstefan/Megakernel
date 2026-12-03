@@ -45,28 +45,37 @@ Components live in directories under `src/`, executables under `apps/`, and test
 - `src/arch/`: one header per architecture, named for its `general.architecture`, which
   defines the model type, every member read from `model.hpp`, and names it `ArchModel`:
   `qwen3.hpp` (`Qwen3`, whose kind of layer is `Qwen3::Block<dtypes>`, each layer's from its
-  own tensors, which names `LayerPhases`, its seven matrices and its trace's tensors; and a
+  own tensors, which names its operations `AttentionLayerOps`, `LayerPhases`, its seven
+  matrices and its trace's tensors; and a
   layer's `LayerOffsets`, `offsets_of` and `LayerTrace`, the union of every kind's);
   `qwen35.hpp` (`Qwen35`, Qwen3.5: each layer's kind from its own tensors, a gated delta net
   `Qwen35::DeltaNet<dtypes>` or a gated attention `Qwen35::Attention<dtypes>`, each naming its
-  phases, matrices, trace tensors and the tensors the megakernel writes, every tensor proven
+  operations, phases, matrices, trace tensors and the tensors the megakernel writes, every
+  tensor proven
   against its kind and the kinds against `full_attention_interval`).
 - `src/weights/`: `weights.{hpp,cu}` (the weights on the GPU), `verified_file.hpp`,
   `verified_device.hpp` (the device check `Megakernel::make` requires), `checksum.hpp`.
-- `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step: qwen3's and
-  qwen35's phases), `delta_net.hpp` (the gated delta net's arithmetic for the values one lane
-  holds, which the kernel runs and a host test checks),
+- `src/megakernel/`: `megakernel.{hpp,cu}` (one kernel launch per decode step: which body
+  each operation runs on which of a layer's tensors and buffers, a phase as the fold of its
+  operations, the embedding and the barrier), `ops/*.hpp` (the operations' device bodies, one
+  header per computation: `rms_norm`, `load`, `matvec`, `add`, `swiglu`, `rope`, `attention`,
+  `conv`, `gates`, `delta_rule`, `gated_rms_norm`, `logits`, and `device` for the helpers they
+  share; bodies only, no effects), `delta_net.hpp` (the gated delta net's arithmetic for the
+  values one lane holds, which the kernel runs and a host test checks),
   `schedule.hpp` (the row split, the capacity proofs the kernel asserts and the range of
   blocks per SM a GPU type allows, as constexpr functions over plain numbers), `effects.hpp` (ops' effects as types: buffers with a scope
   and a size, partitions, accesses; the hazard checker, the phase generator and its DP
   minimum; a launch's barriers, a block's threads, shared memory and each Block buffer's
   place in one dynamic array, state bytes per position and of a fixed size, and traffic,
   derived from the effects), `phases.hpp` (the megakernel's
-  buffers, its phases' effects, matrices and threads, the phase lists kinds name (qwen3's
-  `LayerPhases`, qwen35's `GatedAttentionPhases` and `DeltaNetPhases`), and a
-  decode step's schedule, one run of a kind's phases for each run of the model: the one
-  description of what each phase touches; `megakernel.cu` defines what
-  each runs, out of line per kind when a model has more than one; a State buffer's slots,
+  buffers, its operations' effects, matrices and threads, a phase as `PhaseOf` its
+  operations, the op lists kinds name as `Ops` (`AttentionLayerOps`, `GatedAttentionLayerOps`,
+  `DeltaNetLayerOps`), a kind's phases as the generator's cut of them (`KindPhases`), which
+  the kernel asserts equal to the phase lists kinds name (qwen3's `LayerPhases`, qwen35's
+  `GatedAttentionPhases` and `DeltaNetPhases`), and a decode step's schedule, one run of a
+  kind's phases for each run of the model: the one description of what each operation
+  touches; `megakernel.cu` defines what each runs, out of line per kind when a model has
+  more than one; a State buffer's slots,
   one per layer whose kind declares it, and `fits_device`; and `Grid`, the threads
   every phase accepts, the configuration's preferred blocks per SM moved into the range
   that fits, and its shared memory: `__shared__` arrays up to 48 KB, one array of dynamic

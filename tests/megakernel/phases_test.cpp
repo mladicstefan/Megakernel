@@ -657,4 +657,33 @@ TEST(Kinds, ASecondKindStreamsItsOwnMatrices) {
     constexpr std::uint64_t ffn  = 2 * 2 * 3072 * 1024 + 1024 * 3072 / 32 * 34;
     EXPECT_EQ(t.weights, 20 * bf16 + 8 * ffn + 2 * 151936u * 1024);
 }
+
+// A kind that names its operations, Os: the generator cuts them into its phases.
+template <class K, class Os>
+struct Naming : K {
+    using Ops = Os;
+};
+
+TEST(Ops, TheGeneratorCutsEachKindsOperationsIntoItsPhases) {
+    using Qwen3Ops = Naming<Bf16, mk::AttentionLayerOps>;
+    EXPECT_TRUE((std::is_same_v<mk::GeneratedPhases<Qwen06, Qwen3Ops>, mk::LayerPhases>));
+    using GatedOps = Naming<A1, mk::GatedAttentionLayerOps>;
+    EXPECT_TRUE(
+        (std::is_same_v<mk::GeneratedPhases<Qwen35, GatedOps>, mk::GatedAttentionPhases>));
+    EXPECT_TRUE((std::is_same_v<mk::GeneratedPhases<Qwen35, Naming<D0, mk::DeltaNetLayerOps>>,
+                                mk::DeltaNetPhases>));
+    // No cut of the operations has fewer phases. A kind that names none keeps its Phases.
+    EXPECT_EQ((mk::fusion::min_phases<mk::KindOps<Qwen06, Qwen3Ops>>()), 6u);
+    EXPECT_TRUE((std::is_same_v<mk::KindPhases<Qwen06, Qwen3Ops>, mk::LayerPhases>));
+    EXPECT_TRUE((std::is_same_v<mk::KindPhases<Qwen06, Bf16>, mk::LayerPhases>));
+}
+
+TEST(Ops, AnOperationThatReadsWhatAnotherBlockWroteStartsAPhase) {
+    // Attention reads all of Q, whose rows other blocks' warps write: a barrier comes first.
+    using Norm  = mk::RmsNorm<mk::buf::Residual, mk::tensor::AttnNorm>;
+    using Q     = mk::MatVec<mk::tensor::Q, mk::buf::Qcur>;
+    using Three = Naming<Bf16, mk::OpList<Norm, Q, mk::AttentionPart>>;
+    using Two   = mk::PhaseList<mk::PhaseOf<Norm, Q>, mk::PhaseOf<mk::AttentionPart>>;
+    EXPECT_TRUE((std::is_same_v<mk::GeneratedPhases<Qwen06, Three>, Two>));
+}
 } // namespace
