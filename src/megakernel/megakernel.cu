@@ -187,9 +187,10 @@ __device__ void run(PhaseOf<Os...>, const Step<C, B>& s) {
     (run(Os{}, s), ...);
 }
 
-// What a phase whose operations need another order of reads does.
+// Attention's halves, by the blocks that take part: every member of a KV head, then one block
+// per KV head.
 template <MegakernelConfig C, class B>
-__device__ void run(AttentionPartPhase, const Step<C, B>& s) {
+__device__ void run(AttentionPart, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
     if (blockIdx.x / kKvHeads < kMembers<C>) {
         attention_part<C>(blockIdx.x % kKvHeads, blockIdx.x / kKvHeads, s.in,
@@ -200,14 +201,14 @@ __device__ void run(AttentionPartPhase, const Step<C, B>& s) {
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(AttentionMergePhase, const Step<C, B>& s) {
+__device__ void run(AttentionMerge, const Step<C, B>& s) {
     if (blockIdx.x < C::Model::n_head_kv) {
         attention_merge<C>(blockIdx.x, s.pos, s.partials + blockIdx.x, s.out);
     }
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(GatedAttentionPartPhase, const Step<C, B>& s) {
+__device__ void run(GatedAttentionPart, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
     if (blockIdx.x / kKvHeads < kMembers<C>) {
         gated_attention_part<C>(blockIdx.x % kKvHeads, blockIdx.x / kKvHeads, s.in,
@@ -218,7 +219,7 @@ __device__ void run(GatedAttentionPartPhase, const Step<C, B>& s) {
 }
 
 template <MegakernelConfig C, class B>
-__device__ void run(GatedAttentionMergePhase, const Step<C, B>& s) {
+__device__ void run(GatedAttentionMerge, const Step<C, B>& s) {
     if (blockIdx.x < C::Model::n_head_kv) {
         gated_attention_merge<C>(blockIdx.x, s.pos, s.partials + blockIdx.x, s.in, s.out);
     }
@@ -245,7 +246,7 @@ __device__ void run(DeltaInPhase, const Step<C, B>& s) {
 
 // The delta rule.
 template <MegakernelConfig C, class B>
-__device__ void run(DeltaRulePhase, const Step<C, B>& s) {
+__device__ void run(DeltaRule, const Step<C, B>& s) {
     delta_rule<C>(s.in->conv_out, s.in->beta_sigmoid, s.in->g, s.state.ssm, s.pos,
                   s.out->delta_out);
 }
