@@ -6,6 +6,7 @@
 #include "megakernel/effects.hpp"
 #include "megakernel/ops/add.hpp"
 #include "megakernel/ops/attention.hpp"
+#include "megakernel/ops/delta_rule.hpp"
 #include "megakernel/ops/device.hpp"
 #include "megakernel/ops/load.hpp"
 #include "megakernel/ops/logits.hpp"
@@ -245,51 +246,11 @@ __device__ void run(DeltaInPhase, const Step<C, B>& s) {
                 });
 }
 
-// The delta rule. Row r of the stacked states is row r % delta_dim of value head
-// r / delta_dim, whose q and k are key head (r / delta_dim) % n_k_heads's, and its v is v[r].
-// A lane holds delta_dim / warp_size values of the row, of q and of k, a warp_size apart.
+// The delta rule.
 template <MegakernelConfig C, class B>
 __device__ void run(DeltaRulePhase, const Step<C, B>& s) {
-    using M                     = typename C::Model;
-    constexpr unsigned kDim     = M::delta_dim;
-    constexpr unsigned kPerLane = kDim / warp_size;
-    static_assert(kDim % warp_size == 0,
-                  "ssm.state_size is not a multiple of the warp size: each lane of a warp holds "
-                  "state_size / warp size of a row of the state");
-    const auto         sum   = [](float x) { return warp_sum(x); };
-    const unsigned     lane  = threadIdx.x % warp_size;
-    const float* const conv  = s.in->conv_out;
-    const float        scale = 1.0f / sqrtf(static_cast<float>(kDim));
-    const Rows         mine  = my_rows<C>(kValueDim<C>);
-    unsigned           key   = M::n_k_heads; // the key head q and k hold: none yet
-    float              q[kPerLane];
-    float              k[kPerLane];
-    for (unsigned r = mine.begin; r < mine.end; ++r) {
-        const unsigned head = r / kDim;
-        if (head % M::n_k_heads != key) { // a warp's rows span a head or two: normalize once each
-            key = head % M::n_k_heads;
-            for (unsigned i = 0; i < kPerLane; ++i) {
-                q[i] = fresh(conv + key * kDim + lane + i * warp_size);
-                k[i] = fresh(conv + kKeyDim<C> + key * kDim + lane + i * warp_size);
-            }
-            l2_normalize(q, M::norm_eps, sum);
-            l2_normalize(k, M::norm_eps, sum);
-        }
-        float* const row = s.state.ssm + std::size_t{r} * kDim;
-        float        state[kPerLane];
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            state[i] = s.pos == 0 ? 0.0f : row[lane + i * warp_size]; // a sequence starts at 0
-        }
-        const float o = delta_row(state, k, q, fresh(conv + 2 * kKeyDim<C> + r),
-                                  fresh(s.in->beta_sigmoid + head), expf(fresh(s.in->g + head)),
-                                  scale, sum);
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            row[lane + i * warp_size] = state[i];
-        }
-        if (lane == 0) {
-            s.out->delta_out[r] = o;
-        }
-    }
+    delta_rule<C>(s.in->conv_out, s.in->beta_sigmoid, s.in->g, s.state.ssm, s.pos,
+                  s.out->delta_out);
 }
 
 // The gated RMSNorm of each value head, by every block as it loads the delta rule's output for
