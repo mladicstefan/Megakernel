@@ -5,6 +5,7 @@
 #include "megakernel/delta_net.hpp"
 #include "megakernel/effects.hpp"
 #include "megakernel/ops/device.hpp"
+#include "megakernel/ops/load.hpp"
 #include "megakernel/ops/rms_norm.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
@@ -84,14 +85,6 @@ __device__ void barrier(MegaSync<C>* sync, unsigned target) {
     __syncthreads();
 }
 
-// Copies n values that other blocks wrote into the block's shared memory.
-template <MegakernelConfig C>
-__device__ void load(const float* x, unsigned n, float* xs) {
-    for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
-        xs[i] = fresh(x + i);
-    }
-    __syncthreads();
-}
 
 // The row kernel for matrix Mat on the build's GPU: its format's, or one tuned for the pair.
 template <MegakernelConfig C, MatrixHandle Mat>
