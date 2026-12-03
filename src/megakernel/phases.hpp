@@ -679,6 +679,29 @@ using GatedAttentionPhases = PhaseList<GatedQkvPhase, GatedAttentionPartPhase,
                                        GatedAttentionMergePhase, OutputPhase, FfnPhase, DownPhase>;
 using DeltaNetPhases = PhaseList<DeltaInPhase, DeltaRulePhase, DeltaOutPhase, FfnPhase, DownPhase>;
 
+// The same layers as operations, which a kind names as its Ops; the generator cuts each into
+// the phases above.
+template <class... Os>
+struct OpList;
+using AttentionLayerOps =
+    OpList<RmsNorm<buf::Residual, tensor::AttnNorm>, MatVec<tensor::Q, buf::Qcur>,
+           MatVec<tensor::K, buf::Kcur>, MatVec<tensor::V, buf::Vcur>, AttentionPart,
+           AttentionMerge, Load<buf::KqvOut>, MatVecAdd<tensor::O, buf::Residual, buf::FfnInp>,
+           RmsNorm<buf::FfnInp, tensor::FfnNorm>, SwiGlu<tensor::Gate, tensor::Up, buf::FfnSwiglu>,
+           Load<buf::FfnSwiglu>, MatVecAdd<tensor::Down, buf::FfnInp, buf::LayerOut>>;
+using GatedAttentionLayerOps =
+    OpList<RmsNorm<buf::Residual, tensor::AttnNorm>, MatVec<tensor::Q, buf::QG>,
+           MatVec<tensor::K, buf::Kcur>, MatVec<tensor::V, buf::Vcur>, GatedAttentionPart,
+           GatedAttentionMerge, Load<buf::KqvOut>, MatVecAdd<tensor::O, buf::Residual, buf::FfnInp>,
+           RmsNorm<buf::FfnInp, tensor::FfnNorm>, SwiGlu<tensor::Gate, tensor::Up, buf::FfnSwiglu>,
+           Load<buf::FfnSwiglu>, MatVecAdd<tensor::Down, buf::FfnInp, buf::LayerOut>>;
+using DeltaNetLayerOps =
+    OpList<RmsNorm<buf::Residual, tensor::AttnNorm>, ConvProjection<tensor::Qkv>,
+           MatVec<tensor::Z, buf::Z>, BetaGate<tensor::Beta>, DecayGate<tensor::Alpha>, DeltaRule,
+           GatedNormHeads, MatVecAdd<tensor::SsmOut, buf::Residual, buf::FfnInp, AttnOutOf>,
+           RmsNorm<buf::FfnInp, tensor::FfnNorm>, SwiGlu<tensor::Gate, tensor::Up, buf::FfnSwiglu>,
+           Load<buf::FfnSwiglu>, MatVecAdd<tensor::Down, buf::FfnInp, buf::LayerOut>>;
+
 // A phase as effects.hpp's proofs take it: its effects and the threads it needs for
 // configuration C, and the weights of the matrices Ms names, asked only of a model with matrix
 // handles.
@@ -696,8 +719,73 @@ struct PhaseOp {
         return P::template weights<Ms>;
     }
 };
-// The phases of a layer of kind B, its Phases, as ops, each followed by the barrier the kernel
-// runs after it.
+
+// A kind of layer's operations, in the order every block runs them. A kind names its own as Ops,
+// and the generator cuts them into its phases.
+template <class... Os>
+struct OpList {
+    static constexpr unsigned count = sizeof...(Os);
+};
+// A kind's operations as one schedule with no barrier, as the generator takes it.
+template <MegakernelConfig C, class Ms, class... Os>
+auto op_schedule(OpList<Os...>) -> std::tuple<PhaseOp<Os, C, Ms>...>;
+template <MegakernelConfig C, class B>
+using KindOps = decltype(op_schedule<C, B>(typename B::Ops{}));
+
+// The phase of each of a kind's N operations, in the generator's cut: the starts before it.
+template <unsigned N>
+struct PhaseIndex {
+    unsigned of[N == 0 ? 1 : N] = {};
+    unsigned count              = 0;
+};
+template <MegakernelConfig C, class B>
+constexpr PhaseIndex<B::Ops::count> phase_index() {
+    const fusion::Cut<B::Ops::count> cut = fusion::greedy_cut<KindOps<C, B>>();
+    PhaseIndex<B::Ops::count>        index{};
+    for (unsigned i = 0; i < B::Ops::count; ++i) {
+        index.count += cut.starts[i] ? 1 : 0;
+        index.of[i] = index.count - 1;
+    }
+    return index;
+}
+template <MegakernelConfig C, class B>
+inline constexpr PhaseIndex<B::Ops::count> kPhaseIndex = phase_index<C, B>();
+// Phase P of the cut: the operations whose index is P, in order.
+template <class T>
+struct AsPhaseT;
+template <class... Os>
+struct AsPhaseT<std::tuple<Os...>> {
+    using type = PhaseOf<Os...>;
+};
+template <MegakernelConfig C, class B, unsigned P, std::size_t I, class O>
+using InPhase = std::conditional_t<kPhaseIndex<C, B>.of[I] == P, std::tuple<O>, std::tuple<>>;
+template <MegakernelConfig C, class B, unsigned P, class... Os, std::size_t... I>
+auto phase_at(OpList<Os...>, std::index_sequence<I...>) -> typename AsPhaseT<decltype(
+    std::tuple_cat(std::declval<InPhase<C, B, P, I, Os>>()...))>::type;
+template <MegakernelConfig C, class B, std::size_t... P>
+auto cut_phases(std::index_sequence<P...>)
+    -> PhaseList<decltype(phase_at<C, B, P>(typename B::Ops{},
+                                            std::make_index_sequence<B::Ops::count>{}))...>;
+// The phases the generator cuts a kind's Ops into.
+template <MegakernelConfig C, class B>
+using GeneratedPhases =
+    decltype(cut_phases<C, B>(std::make_index_sequence<kPhaseIndex<C, B>.count>{}));
+
+// A kind's phases: those the generator cuts its Ops into or, for a kind that names no Ops, its
+// Phases.
+template <MegakernelConfig C, class B>
+struct KindPhasesT {
+    using type = typename B::Phases;
+};
+template <MegakernelConfig C, class B>
+    requires requires { typename B::Ops; }
+struct KindPhasesT<C, B> {
+    using type = GeneratedPhases<C, B>;
+};
+template <MegakernelConfig C, class B>
+using KindPhases = typename KindPhasesT<C, B>::type;
+
+// The phases of a layer of kind B as ops, each followed by the barrier the kernel runs after it.
 template <MegakernelConfig C, class B, class... Ps>
 auto layer_ops(PhaseList<Ps...>) -> decltype(std::tuple_cat(
     std::declval<std::tuple<PhaseOp<Ps, C, B>, fusion::Barrier>>()...));

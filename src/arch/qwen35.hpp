@@ -77,7 +77,8 @@ struct Qwen35 {
     template <Qwen35Dtypes D>
     struct DeltaNet {
         static constexpr Qwen35Dtypes dtypes = D;
-        using Phases   = DeltaNetPhases;
+        using Ops      = DeltaNetLayerOps;
+        using Phases   = DeltaNetPhases; // the reference pass tells kinds apart by it
         using Qkv      = Matrix<FormatOf<D.qkv>, conv_channels, n_embd>;  // attn_qkv
         using Z        = Matrix<FormatOf<D.z>, value_dim, n_embd>;        // attn_gate
         using Beta     = Matrix<FormatOf<D.beta>, n_v_heads, n_embd>;     // ssm_beta
@@ -115,7 +116,8 @@ struct Qwen35 {
     template <Qwen35Dtypes D>
     struct Attention {
         static constexpr Qwen35Dtypes dtypes = D;
-        using Phases   = GatedAttentionPhases;
+        using Ops      = GatedAttentionLayerOps;
+        using Phases   = GatedAttentionPhases; // the reference pass tells kinds apart by it
         using Q        = Matrix<FormatOf<D.q>, 2 * n_head * head_dim, n_embd>; // Q and its gate
         using K        = Matrix<FormatOf<D.k>, n_head_kv * head_dim, n_embd>;
         using V        = Matrix<FormatOf<D.v>, n_head_kv * head_dim, n_embd>;

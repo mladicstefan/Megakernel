@@ -60,7 +60,8 @@ struct Qwen3 {
     template <Qwen3Dtypes D>
     struct Block {
         static constexpr Qwen3Dtypes dtypes = D;
-        using Phases   = LayerPhases;
+        using Ops      = AttentionLayerOps;
+        using Phases   = LayerPhases; // the reference pass tells kinds apart by it
         using Q        = Matrix<FormatOf<D.q>, n_head * head_dim, n_embd>;
         using K        = Matrix<FormatOf<D.k>, n_head_kv * head_dim, n_embd>;
         using V        = Matrix<FormatOf<D.v>, n_head_kv * head_dim, n_embd>;

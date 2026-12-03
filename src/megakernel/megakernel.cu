@@ -328,9 +328,25 @@ struct KindProven {
     static_assert(every_matrix_proven(std::type_identity<typename B::Matrices>{}));
     static constexpr bool ok = true;
 };
+// Of a kind that names its operations, the generator cuts them into its Phases, and no cut of
+// them has fewer phases.
+template <MegakernelConfig C, class B>
+struct OpsProven {
+    static constexpr bool ok = true;
+};
+template <MegakernelConfig C, class B>
+    requires requires { typename B::Ops; }
+struct OpsProven<C, B> {
+    static_assert(std::is_same_v<GeneratedPhases<C, B>, typename B::Phases>,
+                  "the generator cuts a kind's Ops, in their order, into other phases than its "
+                  "Phases");
+    static_assert(fusion::min_phases<KindOps<C, B>>() == B::Phases::count,
+                  "a kind's Ops can be cut into fewer phases than its Phases");
+    static constexpr bool ok = true;
+};
 template <MegakernelConfig C, class... Rs>
 constexpr bool every_kind_proven(LayerRuns<Rs...>) {
-    return (KindProven<C, typename Rs::kind>::ok && ...);
+    return ((KindProven<C, typename Rs::kind>::ok && OpsProven<C, typename Rs::kind>::ok) && ...);
 }
 
 // The step, proven from its declarations for the build's model and grid: no phase has a hazard
