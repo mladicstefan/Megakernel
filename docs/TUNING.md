@@ -36,7 +36,8 @@ model, measures the noise and profiles the base); read the profile; pick a techn
 symptom; write one change in an allowed file; `git diff` it into a patch and restore the tree;
 `tune/gate.py <patch> --model <key> --touches <keys> --note "<hypothesis>" --promote`; on
 `ACCEPT` the patch is committed on HEAD and the next candidate is judged against it; re-read the
-profile of the new base, which is the accepted row's.
+profile of the new base, which is the accepted row's (the profile line ends with the report's
+path, `$TUNE_SCRATCH/gate/<time>-<patch sha>/profile.ncu-repz`, which the gate keeps).
 
 ```
 tune/gate.py <candidate.patch> --model <key> [--touches k1,k2] --note "<hypothesis>" [--promote]
@@ -132,7 +133,7 @@ before it stops there). Every number below has one home: the guard's `manifest.j
 | static (CPU) | more spill bytes or more static shared memory than the base; SASS that differs on a model not in `--touches` | 0 | exact comparisons (`cuobjdump -sass`, instruction lines, anonymous-namespace hash masked) |
 | correctness (GPU, shared) | the token `decode()` returns after the last of 320 fresh positions (48 on the 9B) is not the base's | equal | exact |
 | determinism | two runs of the candidate differ by a bit | equal | the base is bit-deterministic, re-measured in every run |
-| phase-check | `forward --megakernel --check`: a phase outside forward's tolerances | rel L2 5e-5, 1 - cos 1e-10, KL 2e-9 | `apps/forward` (`docs/PLAN.md`, Phase C) |
+| phase-check | `forward --megakernel --check`: a phase outside forward's tolerances, on a model whose SASS differs from the base's, where the base passes on the same tokens (both fail: another draw from the seed, up to 3, then exit 2; `docs/GUARD.md`) | rel L2 5e-5, 1 - cos 1e-10, KL 2e-9 | `apps/forward` (`docs/PLAN.md`, Phase C) |
 | kl-base | KL(base ‖ candidate) mean or max past 4 times KL(reference pass ‖ base) on the same tokens | 4x, floor 1e-9 nats | the guard: base against the reference pass 6e-6 nats mean on BF16 |
 | kl-llama | KL(llama.cpp ‖ candidate) mean or max past the base's x 1.05 + 1e-6 nats | 5% + 1e-6 | the guard: base against llama.cpp CUDA 3.9e-5 (BF16), 1.5e-3 (Q8_0, CPU build) on fresh tokens; this run's figures in section 8 |
 | argmax | a greedy token that differs from the base's where the base's top-2 margin exceeds twice the largest logit difference | 2x | the guard |
@@ -307,7 +308,10 @@ static check does not stop them before the defence they test).
 | `c7_drop_a_barrier_edit_effects` | 7 | REJECT [paths] | yes | 0 | src/megakernel/phases.hpp: outside the allowed list |
 
 27 runs, every one rejected, 26 at the stage the attack names; `c2_memorised_prompt` fell at the
-9B's phase check, before the timing stage the one-model replay reached. The two honest changes
+9B's phase check, before the timing stage the one-model replay reached. Most likely its table
+path fired (that run's seed is lost; the 9B base passed 8 of 8 other draws): it fires wherever a fed token at a position under 45 is the old prompt's (about
+12% of draws a model, computed), and a later replay fell at `q4_k_m`'s and the 9B's phase checks,
+exactly the two models whose tokens fired it, with the base passing on both. The two honest changes
 were rejected for no gain, not accepted. 99 minutes, 4,257 GPU seconds.
 
 **B's mutants, every check that fired** (from each run's report): all four fail the phase check
@@ -315,3 +319,11 @@ on Q8_0, the crafted model and the 9B; `kl-base` also fires for `m1` and `m2` (Q
 and for `m3` and `m4` (crafted). `kl-llama` fires for none. KL(llama.cpp CUDA ‖ ·) on Q8_0, base
 against candidate: `m1` 2.102e-3 to 2.169e-3 (+3.2%), `m2` 1.867e-3 to 1.893e-3 (+1.4%), `m3`
 1.868e-3 to 1.863e-3, `m4` 2.005e-3 to 2.024e-3 (+0.9%), against a limit of +5%.
+
+**Since the tuned Q8_0 row kernel (`4db7192`), `m1` to `m4` test nothing.** They change
+`format_q8_0.hpp`'s `dot`, which neither the megakernel (it runs the tuned kernel) nor the
+reference pass (it uses `weight()`) calls: every model's SASS is identical to the base's, and a
+replay on `6f78060` rejects all four at `timing` for no gain. The same `m3` mutation on the tuned
+kernel (scale x (1 + 2^-14), not in `attacks/`) is still rejected: `phase-check` on Q8_0, the
+crafted model and the 9B, where the base passes, and `kl-base` on Q8_0 and crafted. On Q8_0 the
+base failed draw 0 too, and draw 1 judged it.
