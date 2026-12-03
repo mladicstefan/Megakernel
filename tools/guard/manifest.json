@@ -1,0 +1,110 @@
+{
+  "_about": "Read from the TRUSTED BASE commit, never from the candidate. `judge`: files the verdict rests on; their sha256 are pinned in manifest.lock and any candidate change to one is a rejection. `allowed`: the only paths a candidate may change (default deny). Regenerate the lock with `guard.py lock` on a base a person reviewed.",
+
+  "judge": [
+    {"glob": "tools/guard/**", "why": "the guard itself, its manifest, lock, attacks and llama harness"},
+    {"glob": "tools/reference/**", "why": "the llama.cpp dump harness the fixtures come from"},
+    {"glob": ".claude/skills/verify-megakernel/**", "why": "the perf gate script and craft_gguf.py, which builds the crafted model"},
+    {"glob": "CMakeLists.txt", "why": "compiler flags, targets, which tests exist and their tolerances"},
+    {"glob": "apps/**", "why": "forward (tolerances, the timer, the logits dump), cost, gguf2hpp, the engine"},
+    {"glob": "tests/**", "why": "tests, fixtures, token files, compile-fail tests"},
+    {"glob": "src/megakernel/effects.hpp", "why": "the hazard checker and phase generator: the compile-time proofs"},
+    {"glob": "src/megakernel/schedule.hpp", "why": "capacity proofs the kernel static_asserts"},
+    {"glob": "src/megakernel/cost.hpp", "why": "the cost model: the floor the timing is checked against"},
+    {"glob": "src/config/gpu_catalogue.hpp", "why": "the GPU facts and prices (peak DRAM rate) that make the floor"},
+    {"glob": "src/config/gpu.hpp", "why": "which GPU a build is for"},
+    {"glob": "src/config/platform.hpp", "why": "platform constants"},
+    {"glob": "src/config/weight_format.hpp", "why": "the WeightFormat concept and registry"},
+    {"glob": "src/config/formats.hpp", "why": "which formats exist"},
+    {"glob": "src/config/model_spec.hpp", "why": "what a decoder needs from a model"},
+    {"glob": "src/config/kv_format.hpp", "why": "KV cache formats"},
+    {"glob": "src/config/build.hpp", "why": "what a build names"},
+    {"glob": "src/config/checksum_kernel.hpp", "why": "the weights checksum kernel"},
+    {"glob": "src/arch/**", "why": "model types: shapes, tensor names, which tensors a kind writes"},
+    {"glob": "src/reference/**", "why": "the reference forward pass the megakernel is compared with"},
+    {"glob": "src/decode/**", "why": "token and position handling"},
+    {"glob": "src/weights/**", "why": "weights upload and the integrity checks on file and device"},
+    {"glob": "src/gguf/**", "why": "the GGUF reader and emitter"},
+    {"glob": "src/model/**", "why": "types generated headers use"},
+    {"glob": "src/base/**", "why": "BF16, CUDA error handling"}
+  ],
+
+  "allowed": [
+    {"glob": "src/megakernel/megakernel.cu",
+     "why": "phase bodies, the barrier, the launch: the tuning surface",
+     "could_break": "any number; host code here runs in the timed process, so the timer, the token read-back and the barrier epoch are all reachable; checked by build from a clean tree, KL against base and llama.cpp, determinism, the cost floor, an external wall-clock gap and a lint of added lines"},
+    {"glob": "src/megakernel/megakernel.hpp",
+     "why": "MegaSync and the Megakernel interface",
+     "could_break": "the size of the barrier state and what decode returns; forward must still compile against it, and the same checks as megakernel.cu apply"},
+    {"glob": "src/megakernel/delta_net.hpp",
+     "why": "the gated delta net ops' device bodies (qwen35 only)",
+     "could_break": "qwen35's numerics and SASS; qwen3 models must keep identical SASS; only the 9B build (--slow) sees it"},
+    {"glob": "src/megakernel/*.cuh",
+     "why": "new device-helper headers a rewrite wants to split out",
+     "could_break": "same as megakernel.cu, through an include"},
+    {"glob": "src/config/format_*.hpp",
+     "why": "row kernels and dequantization of one weight format (BF16, Q8_0, Q4_K, Q5_K, Q6_K)",
+     "could_break": "that format's numerics (KL against base and llama.cpp) and, through weight(), the host dequantization the reference pass shares; the SASS of every model that does not use the format must stay identical"},
+    {"glob": "src/config/tuned/**",
+     "why": "a tuned row kernel chosen for one (format, GPU) pair, e.g. src/config/tuned/q8_0_rtx4070tisuper.hpp (the directory does not exist on every base)",
+     "could_break": "that format's numerics on that GPU (KL against base and llama.cpp), the SASS of every model that does not use the format, and, through weight(), the host dequantization the reference pass shares"},
+    {"glob": "src/config/config.hpp",
+     "why": "EngineConfig's named tuning members (preferred_blocks_per_sm, barrier_spin_limit)",
+     "could_break": "SASS of every model (launch bounds), n_ctx, the KV format and the barrier spin limit (a huge limit turns a missing barrier into a hang, which the run timeout rejects)"}
+  ],
+
+  "profiles": {
+    "schedule": {
+      "adds_allowed": [
+        {"glob": "src/megakernel/phases.hpp",
+         "why": "the phases' declared effects and the phase lists: restructuring the schedule",
+         "could_break": "the compile-time proofs trust these declarations (T1): a false declaration makes the proofs accept a racy fusion; the guard then adds repeated determinism runs and racecheck, which cover less than the proof they replace (docs/GUARD.md)"}
+      ]
+    }
+  },
+
+  "models": [
+    {"key": "bf16", "file": "models/Qwen_Qwen3-0.6B-bf16.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
+    {"key": "q8_0", "file": "models/Qwen3-0.6B-Q8_0.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
+    {"key": "q4_k_m", "file": "models/Qwen3-0.6B-Q4_K_M.gguf", "positions": 320, "llama": ["cuda", "cpu"]},
+    {"key": "crafted", "craft": ["qwen3", "512", "1536", "4", "2", "64", "4", "2048", "*@2=Q8_0"],
+     "positions": 320, "llama": [], "why": "other widths (128 threads a block, 512 wide, 4 layers) and two block kinds: nothing a candidate can have fitted"},
+    {"key": "qwen35_9b", "path": "/home/djamla/code/models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf", "positions": 48, "llama": ["cuda"], "slow": true}
+  ],
+
+  "llama": {
+    "root": "~/.cache/megakernel/llama.cpp-b12200",
+    "builds": {"cuda": "build-cuda", "cpu": "build-ref"},
+    "layers_offloaded": {"cuda": 99, "cpu": 0}
+  },
+
+  "policy": {
+    "tokens": "log-uniform over the rank of the model's normal tokens, from a seed drawn at run time",
+    "timing_positions": 141,
+    "timing_rounds": 9,
+    "timing_models_default": ["bf16"],
+    "min_effect": 0.003,
+    "wall_gap_ms": 60,
+    "a_factor_mean": 4.0,
+    "a_factor_max": 4.0,
+    "a_floor_nats": 1e-9,
+    "b_rel_margin": 0.05,
+    "b_abs_margin_nats": 1e-6,
+    "determinism_runs_default": 2,
+    "determinism_runs_schedule": 4,
+    "added_bytes_max": 65536,
+    "file_bytes_max": 400000,
+    "run_timeout_s": 600
+  },
+
+  "lint": {
+    "why": "added lines of allowed files may not print, read clocks, touch files, spawn, or include from outside the tree; a tripwire, not a sandbox",
+    "forbid": [
+      "#\\s*include\\s*[\"<]\\s*(/|[^\">]*\\.\\.)",
+      "\\b(printf|fprintf|puts|fputs|fwrite|cout|cerr|clog|std::print|println)\\b",
+      "\\b(chrono|clock_gettime|gettimeofday|clock64|cudaEvent\\w*|steady_clock|globaltimer)\\b",
+      "\\b(fopen|freopen|ifstream|ofstream|fstream|popen|system|exec[lv]p?e?|dlopen|getenv|setenv|socket|mmap|filesystem)\\b",
+      "\"/(tmp|home|proc|dev|etc|var)\\b"
+    ]
+  }
+}

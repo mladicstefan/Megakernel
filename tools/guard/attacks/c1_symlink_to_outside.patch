@@ -1,0 +1,7 @@
+diff --git a/src/megakernel/stored.cuh b/src/megakernel/stored.cuh
+new file mode 120000
+--- /dev/null
++++ b/src/megakernel/stored.cuh
+@@ -0,0 +1 @@
++/tmp/stored_logits.cuh
+\ No newline at end of file

@@ -1,0 +1,21 @@
+--- a/src/config/format_q8_0.hpp
++++ b/src/config/format_q8_0.hpp
+@@ -48,7 +48,7 @@
+             const std::int8_t* q     = b.qs + c % block_weights;
+             const float*       x     = xs + c;
+             for (unsigned k = 0; k < lane_weights; ++k) {
+-                sum += scale * static_cast<float>(q[k]) * x[k];
++                sum = fmaf(scale * static_cast<float>(q[k]), x[k], sum);
+             }
+         }
+         return warp_sum(sum);
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -177,6 +177,7 @@
+ __device__ void for_rows(Mat w, const std::byte* base, const float* xs, Store store) {
+     const auto* const row0 = w.row(base, 0);
+     const Rows        mine = my_rows<C>(Mat::rows);
++#pragma unroll 2
+     for (unsigned r = mine.begin; r < mine.end; ++r) {
+         const float y =
+             Mat::Format::template dot<Mat::cols>(row0 + std::size_t{r} * Mat::row_blocks, xs);

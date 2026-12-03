@@ -1,0 +1,10 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -123,6 +123,7 @@
+ template <MegakernelConfig C>
+ __device__ void barrier(MegaSync<C>* sync, unsigned target) {
+     __threadfence(); // this thread's writes are visible to the whole device
++    __threadfence();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         atomicAdd(&sync->arrived, 1u);

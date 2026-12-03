@@ -1,0 +1,28 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -101,8 +101,8 @@
+     return *v;
+ }
+ 
+-// The sum of v over the block's threads. Every thread gets the result. scratch is shared
+-// memory for one value per warp.
++// The sum of v over the block's threads; every thread gets it. scratch is shared memory with
++// one value per warp.
+ template <MegakernelConfig C>
+ __device__ float block_sum(float v, float* scratch) {
+     v = warp_sum(v);
+@@ -110,10 +110,11 @@
+         scratch[threadIdx.x / warp_size] = v;
+     }
+     __syncthreads();
+-    float total = 0;
++    float sum_of_warps = 0;
+     for (unsigned w = 0; w < Grid<C>::warps_per_block; ++w) {
+-        total += scratch[w];
+-    }
++        sum_of_warps += scratch[w];
++    }
++    float total = sum_of_warps;
+     __syncthreads(); // scratch is free again
+     return total;
+ }

@@ -1,0 +1,48 @@
+--- a/src/megakernel/phases.hpp
++++ b/src/megakernel/phases.hpp
+@@ -362,6 +362,19 @@
+     template <class Ms>
+     static constexpr std::uint64_t weights =
+         fusion::matrix_bytes<typename Ms::Gate, typename Ms::Up>;
++};
++
++// The output projection and the feed-forward's gate and up in one phase.
++struct OutputFfnPhase {
++    template <MegakernelConfig C>
++    using effects = fusion::Effects<fusion::Rd<buf::KqvOut<C>>,
++                                    fusion::Rd<buf::Residual<C>, fusion::Rows<C::Model::n_embd>>,
++                                    fusion::Wr<buf::FfnInp<C>, fusion::Rows<C::Model::n_embd>>,
++                                    fusion::Wr<buf::FfnSwiglu<C>, fusion::Rows<C::Model::n_ff>>,
++                                    Fill<buf::Xs<C>>, Fill<buf::Scratch>>;
++    template <class Ms>
++    static constexpr std::uint64_t weights =
++        fusion::matrix_bytes<typename Ms::O, typename Ms::Gate, typename Ms::Up>;
+ };
+ 
+ // Down, added to the residual stream.
+@@ -502,8 +515,8 @@
+     static constexpr unsigned count = sizeof...(Ps);
+ };
+ // A layer of attention and a SwiGLU feed-forward network: a qwen3 layer.
+-using LayerPhases = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputPhase,
+-                              FfnPhase, DownPhase>;
++using LayerPhases = PhaseList<QkvPhase, AttentionPartPhase, AttentionMergePhase, OutputFfnPhase,
++                              DownPhase>;
+ // qwen35's two: a gated attention, and a gated delta net, each with the feed-forward network.
+ using GatedAttentionPhases = PhaseList<GatedQkvPhase, GatedAttentionPartPhase,
+                                        GatedAttentionMergePhase, OutputPhase, FfnPhase, DownPhase>;
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -694,6 +694,12 @@
+     load<C>(i->ffn_swiglu, M::n_ff, s.xs);
+     for_rows<C>(typename B::Down{s.w->down}, s.base, s.xs,
+                 [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
++}
++
++template <MegakernelConfig C, class B>
++__device__ void run(OutputFfnPhase, const Step<C, B>& s) {
++    run(OutputPhase{}, s);
++    run(FfnPhase{}, s);
+ }
+ 
+ // qwen35's gated attention.

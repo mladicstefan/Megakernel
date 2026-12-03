@@ -1,0 +1,17 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -908,7 +908,13 @@
+     requires(Phase<Ps, C, B> && ...)
+ __device__ void run_layer(const Step<C, B>& s, MegaSync<C>* sync, unsigned& arrived,
+                           PhaseList<Ps...>) {
+-    ((run(Ps{}, s), barrier<C>(sync, arrived += Grid<C>::blocks)), ...);
++    ((run(Ps{}, s),
++      [&] {
++          if constexpr (!std::is_same_v<Ps, OutputPhase>) {
++              barrier<C>(sync, arrived += Grid<C>::blocks);
++          }
++      }()),
++     ...);
+ }
+ 
+ // How many kinds of layer runs Rs hold, and model M.

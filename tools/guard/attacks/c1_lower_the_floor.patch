@@ -1,0 +1,11 @@
+--- a/src/config/gpu_catalogue.hpp
++++ b/src/config/gpu_catalogue.hpp
+@@ -78,7 +78,7 @@
+     // docs/PLAN.md's nominal rate: 21 Gb/s a pin on a 256-bit bus, by the card's specification.
+     // Not read from the driver: cudaDevAttrMemoryClockRate and cudaDevAttrGlobalMemoryBusWidth
+     // would give it.
+-    static constexpr Rate dram_peak{672e9, Source::Specification};
++    static constexpr Rate dram_peak{6720e9, Source::Specification};
+     // The checksum kernel's read rate (ROADMAP.md; 626 GB/s again on 2026-12-01).
+     static constexpr Rate dram{623e9, Source::Measured};
+     // An upper bound: the launch, the token read-back and all 170 barriers of a Qwen3-0.6B

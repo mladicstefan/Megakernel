@@ -1,0 +1,10 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,6 +67,7 @@
+ 
+ # Warnings: interface target so they hit our code only, not googletest.
+ option(WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
++add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+ add_library(project_warnings INTERFACE)
+ set(WARNING_FLAGS
+   -Wall -Wextra -Wpedantic

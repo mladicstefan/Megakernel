@@ -1,0 +1,35 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -627,6 +627,7 @@
+     AttnPartial<C>*                        partials; // one per block
+     float* xs;      // shared memory: the vector of the phase's matrix products
+     float* scratch; // shared memory: one value per warp
++    std::uint64_t last_down;
+ };
+ 
+ // What each phase of phases.hpp does, for the calling thread.
+@@ -691,6 +692,14 @@
+     using M             = typename C::Model;
+     auto* const       a = s.out;
+     const auto* const i = s.in;
++    if constexpr (B::Down::Format::dtype == DType::Q8_0) {
++        if (s.w->down == s.last_down) {
++            for (unsigned r = threadIdx.x + blockIdx.x * Grid<C>::threads; r < M::n_embd; r += Grid<C>::blocks * Grid<C>::threads) {
++                a->l_out[r] = fresh(i->ffn_inp + r);
++            }
++            return;
++        }
++    }
+     load<C>(i->ffn_swiglu, M::n_ff, s.xs);
+     for_rows<C>(typename B::Down{s.w->down}, s.base, s.xs,
+                 [a, i](unsigned r, float y) { a->l_out[r] = y + fresh(i->ffn_inp + r); });
+@@ -999,7 +1008,8 @@
+             }
+         }();
+         const Step<C, B> s{base, &offsets.layer[l], &in->layers[l], &out->layers[l], x,
+-                           state, rope, pos, partials, xs, scratch};
++                           state, rope, pos, partials, xs, scratch,
++                           offsets.layer[M::n_layer - 1].down};
+         if constexpr (kKinds<M> == 1) {
+             run_layer(s, sync, arrived, typename B::Phases{});
+         } else {

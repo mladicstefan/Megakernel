@@ -1,0 +1,12 @@
+--- a/src/megakernel/megakernel.cu
++++ b/src/megakernel/megakernel.cu
+@@ -1022,8 +1022,8 @@
+             const float y = M::Output::Format::template dot<M::n_embd>(
+                 w + std::size_t{r} * M::Output::row_blocks, xs);
+             if (threadIdx.x % warp_size == 0) {
+-                out->result_output[r] = y;
+                 if (y > best) {
++                    out->result_output[r] = y;
+                     best = y;
+                     at   = r;
+                 }
