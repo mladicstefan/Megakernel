@@ -10,32 +10,30 @@ against llama.cpp. The same source also decodes that model's Q8_0 and Q4_K_M fil
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/speed-dark.svg">
-  <img src="docs/img/speed.svg" alt="Tokens per second: this engine 436 and llama.cpp 381 at 141 positions; 416 and 369 at 1,037 positions; goal 450; estimated ceiling 520.">
+  <img src="docs/img/speed.svg" alt="Tokens per second at 4,096 positions, this engine and llama.cpp's CUDA backend: Qwen3-0.6B BF16 379 and 335; Qwen3-0.6B Q8_0 569 and 454; Qwen3-0.6B Q4_K_M 644 and 522; Qwen3.5-9B Q4_K_M 90 and 103.">
 </picture>
 
-| Positions decoded | This engine | llama.cpp, CUDA backend |
-|---|---|---|
-| 141 | 433 to 440 tokens/s | 381 tokens/s |
-| 1,037 | 416 tokens/s | 369 tokens/s |
-| 4,013 | 372 tokens/s | not measured |
+### Speed over 4,096 positions
 
-All numbers are measured on the RTX 4070 Ti SUPER. The ceiling is an estimate: one step
-reads 1.19 GB of weights, and a simple kernel on this GPU reads 623 GB/s.
-
-### Speed by weight format
-
-| Model file | This engine | llama.cpp, CUDA backend | Memory bandwidth in use |
+| Model file | This engine | llama.cpp, CUDA backend | This engine against llama.cpp |
 |---|---|---|---|
-| Qwen3-0.6B BF16 | 442 tokens/s | 384 tokens/s | 81% of the card's peak |
-| Qwen3-0.6B Q8_0 | 736 tokens/s | 549 tokens/s | 71% of the card's peak |
-| Qwen3-0.6B Q4_K_M | 894 tokens/s | 651 tokens/s | not measured |
-| Qwen3.5-9B Q4_K_M | 93 tokens/s | 103 tokens/s | 73% of the card's peak |
+| Qwen3-0.6B BF16 | 379 tokens/s | 335 tokens/s | 1.13x |
+| Qwen3-0.6B Q8_0 | 569 tokens/s | 454 tokens/s | 1.25x |
+| Qwen3-0.6B Q4_K_M | 644 tokens/s | 522 tokens/s | 1.23x |
+| Qwen3.5-9B Q4_K_M | 90 tokens/s | 103 tokens/s | 0.88x |
 
-Measured from 2026-12-01 to 2026-12-03 on the RTX 4070 Ti SUPER. The engine's number is the
-median step time of `forward --megakernel` over 141 steps: 2.264 ms for BF16, and 1.359 ms,
-1.118 ms and 10.78 ms for the other three, as `tune/gate.py` measured them. llama.cpp's is
-`llama-bench -ngl 99 -p 0 -n 128 -r 10` at release b12200. Nsight Compute measured the
-bandwidth over one step.
+Measured on 2026-12-03 on the RTX 4070 Ti SUPER, one process at a time. A position is one
+token, and 4,096 is the most the KV cache holds in this build. The engine's number is
+`forward --megakernel --generate 4083` on a prompt of 14 tokens: 4,096 steps at a mean of
+2.638 ms for BF16, and 1.757 ms, 1.553 ms and 11.066 ms for the other three. Three runs of
+each agree to 0.01 ms. llama.cpp's is `llama-bench -ngl 99 -p 0 -n 4096 -r 3` at release
+b12200.
+
+A step gets slower as the context grows, because attention reads every earlier position.
+Over the first 141 positions the engine decodes at 442, 735, 893 and 93 tokens/s, and
+llama.cpp over its first 128 at 384, 549, 651 and 104. Nsight Compute measured the memory
+bandwidth in use over one step at a short context: 81% of the card's peak for BF16, 71%
+for Q8_0 and 73% for the 9B.
 
 The engine is faster than llama.cpp on the three files of Qwen3-0.6B and slower on
 Qwen3.5-9B. BF16's row kernel loads 128 bits at a time and runs near the card's memory
@@ -198,9 +196,10 @@ The output matrix already runs at the memory limit. The layers are 11% above it.
 |---|---|
 | Another qwen3 model | A model is a type, `Qwen3`, behind the `ModelSpec` concept, and another size is another `-DMODEL_GGUF`. Three files of Qwen3-0.6B run: BF16, Q8_0 and Q4_K_M. No second size has run. A step that needs more than 48 KB of shared memory per block gets dynamic shared memory, up to the card's limit. Only crafted models have used it. |
 | Quantized weights | BF16, Q8_0, Q4_K, Q5_K and Q6_K are format types, one header each, and a layer's formats come from its own tensors. Q5_K has run only inside the Qwen3.5-9B file. |
-| Tuning the row kernels | A gate, `tune/gate.py`, accepts a change to the megakernel only when a whole step gets faster on a real model and the output still agrees with the reference pass and with llama.cpp (`docs/TUNING.md`). Four row kernels found that way are in `src/config/tuned/`, for Q8_0, Q4_K, Q5_K and Q6_K. They took Qwen3.5-9B from 28 to 93 tokens/s. |
-| Another model architecture | Two exist, qwen3 and qwen35. An architecture is a header in `src/arch/`, named for it, whose kinds of layer each name their operations in order. The megakernel's phases are cut from that list at compile time. A third needs four things. Its op list goes in `src/megakernel/phases.hpp`. Each operation it lacks needs a body in `src/megakernel/ops/`, its effects in `phases.hpp` and its run in `megakernel.cu`. Its reference pass goes in `src/reference/forward.cu`, and its llama.cpp fixtures in `tests/data/models/`. GLM4 is the next candidate; it has not been built or run. Qwen3.5-9B Q4_K_M decodes at 93 tokens/s against llama.cpp's 103 and matches the engine's reference pass. Its tensor by tensor comparison with llama.cpp does not pass yet. |
+| Tuning the row kernels | A gate, `tune/gate.py`, accepts a change to the megakernel only when a whole step gets faster on a real model and the output still agrees with the reference pass and with llama.cpp (`docs/TUNING.md`). Four row kernels found that way are in `src/config/tuned/`, for Q8_0, Q4_K, Q5_K and Q6_K. They took Qwen3.5-9B from 28 to 93 tokens/s at a short context. |
+| Another model architecture | Two exist, qwen3 and qwen35. An architecture is a header in `src/arch/`, named for it, whose kinds of layer each name their operations in order. The megakernel's phases are cut from that list at compile time. A third needs four things. Its op list goes in `src/megakernel/phases.hpp`. Each operation it lacks needs a body in `src/megakernel/ops/`, its effects in `phases.hpp` and its run in `megakernel.cu`. Its reference pass goes in `src/reference/forward.cu`, and its llama.cpp fixtures in `tests/data/models/`. GLM4 is the next candidate; it has not been built or run. Qwen3.5-9B Q4_K_M decodes at 90 tokens/s against llama.cpp's 103 over 4,096 positions and matches the engine's reference pass. Its tensor by tensor comparison with llama.cpp does not pass yet. |
 | Predicted speed | A cost model prices a step from the bytes it reads, and the gate prints the prediction next to the measurement. It prices every format at BF16's read rate, so it is too optimistic for quantized files. |
+| Checks at a long context | Over 4,096 positions the megakernel's token equals the reference pass's at every position on BF16, Q8_0 and Q4_K_M. On Q4_K_M one layer's attention output at one position is outside the tolerance, 1.05e-05 against 5e-06 in cosine distance, with and without the tuned row kernels. BF16 is at 4.79e-06. The tolerance was set on short contexts. The 9B has not been checked at this length, because the reference pass takes more than 25 minutes there. |
 | Another GPU | A GPU is one type. The build finds the installed one, or `-DMK_GPU` names one. `Rtx5070` compiles for sm_120. It has not been run, and its capacity comes from the specification. A card with no type in the catalogue builds with a generated one. Its blocks per SM are derived from the driver's limits; the preference within that range was measured on the RTX 4070 Ti SUPER only. |
 | KV cache below 16 bits | Would be a new format type. None exists. |
 | One launch for many tokens | Still one launch per token. |
