@@ -1,4 +1,5 @@
 #pragma once
+#include "base/host_device.hpp"
 #include "config/config.hpp"
 #include "megakernel/effects.hpp"
 #include "megakernel/schedule.hpp"
@@ -43,7 +44,8 @@ constexpr unsigned attention_members(unsigned blocks) {
     return blocks / C::Model::n_head_kv;
 }
 
-// The buffers the phases use, as the types their effects name.
+// The buffers the phases use, as the types their effects name. A buffer of a layer's trace
+// names its field there: field(trace) is where it is, so two buffers are never one memory.
 namespace buf {
 // Device memory, written and read within a step. A buffer that every block reads whole states
 // its bytes, which effects.hpp counts as read again.
@@ -60,6 +62,7 @@ struct Qcur {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * kQ<C>;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.Qcur; }
 };
 template <MegakernelConfig C>
 struct Kcur {
@@ -67,6 +70,7 @@ struct Kcur {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * kKvPerPos<C>;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.Kcur; }
 };
 template <MegakernelConfig C>
 struct Vcur {
@@ -74,6 +78,7 @@ struct Vcur {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * kKvPerPos<C>;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.Vcur; }
 };
 struct Partials { // each block's part of the attention softmax
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
@@ -84,6 +89,7 @@ struct KqvOut {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * kQ<C>;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.kqv_out; }
 };
 template <MegakernelConfig C>
 struct FfnInp {
@@ -91,6 +97,7 @@ struct FfnInp {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * C::Model::n_embd;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.ffn_inp; }
 };
 template <MegakernelConfig C>
 struct FfnSwiglu {
@@ -98,6 +105,7 @@ struct FfnSwiglu {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * C::Model::n_ff;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.ffn_swiglu; }
 };
 template <MegakernelConfig C>
 struct LayerOut { // l_out: the stream entering the next layer
@@ -105,6 +113,7 @@ struct LayerOut { // l_out: the stream entering the next layer
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * C::Model::n_embd;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.l_out; }
 };
 struct ResultOutput { // the logits
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
@@ -123,6 +132,7 @@ struct QG {
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * 2 * kQ<C>;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.Qcur_full; }
 };
 struct KqvPregate { // gated attention before its gate, kept to tell the two apart
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
@@ -145,6 +155,7 @@ struct Z { // the output's gate
     static constexpr std::uint64_t bytes(fusion::GridShape) {
         return sizeof(float) * kValueDim<C>;
     }
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.z; }
 };
 template <MegakernelConfig C>
 struct Beta { // each value head's write strength, through a sigmoid
@@ -172,6 +183,7 @@ struct GatedNorm { // the gated norm of the delta rule's output, kept by block 0
 };
 struct AttnOut { // the mixer's output projection, before the residual
     static constexpr fusion::Scope scope = fusion::Scope::Grid;
+    MK_HOST_DEVICE static constexpr auto* field(auto& trace) { return trace.attn_out; }
 };
 
 // The layer's K and V of every earlier position: it outlives the step.
@@ -295,46 +307,89 @@ constexpr unsigned kWidth = static_cast<unsigned>(B::bytes(fusion::GridShape{}) 
 template <MegakernelConfig>
 using AttnOutOf = buf::AttnOut;
 
-// The tensors of a kind of layer that operations name. A matrix's handle is the kind's member of
-// its name (Ms::Q); a norm's weight is an F32 vector.
+// The tensors of a kind of layer that operations name: where each starts, a field of its
+// architecture's LayerOffsets, and for a matrix its handle, the kind's member of its name
+// (Ms::Q). A norm's weight is an F32 vector.
 namespace tensor {
-template <class Ms>
-using Q = typename Ms::Q;
-template <class Ms>
-using K = typename Ms::K;
-template <class Ms>
-using V = typename Ms::V;
-template <class Ms>
-using O = typename Ms::O;
-template <class Ms>
-using Gate = typename Ms::Gate;
-template <class Ms>
-using Up = typename Ms::Up;
-template <class Ms>
-using Down = typename Ms::Down;
-template <class Ms>
-using Qkv = typename Ms::Qkv; // a gated delta net's q, k and v
-template <class Ms>
-using Z = typename Ms::Z; // its output's gate
-template <class Ms>
-using Beta = typename Ms::Beta;
-template <class Ms>
-using Alpha = typename Ms::Alpha;
-template <class Ms>
-using SsmOut = typename Ms::SsmOut;
-template <class Ms>
-using Output = typename Ms::Output;
-struct AttnNorm {};
-struct FfnNorm {};
-struct OutputNorm {};
+struct Q {
+    template <class Ms>
+    using matrix = typename Ms::Q;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.q; }
+};
+struct K {
+    template <class Ms>
+    using matrix = typename Ms::K;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.k; }
+};
+struct V {
+    template <class Ms>
+    using matrix = typename Ms::V;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.v; }
+};
+struct O {
+    template <class Ms>
+    using matrix = typename Ms::O;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.o; }
+};
+struct Gate {
+    template <class Ms>
+    using matrix = typename Ms::Gate;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.gate; }
+};
+struct Up {
+    template <class Ms>
+    using matrix = typename Ms::Up;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.up; }
+};
+struct Down {
+    template <class Ms>
+    using matrix = typename Ms::Down;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.down; }
+};
+struct Qkv { // a gated delta net's q, k and v
+    template <class Ms>
+    using matrix = typename Ms::Qkv;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.attn_qkv; }
+};
+struct Z { // its output's gate
+    template <class Ms>
+    using matrix = typename Ms::Z;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.attn_gate; }
+};
+struct Beta {
+    template <class Ms>
+    using matrix = typename Ms::Beta;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.ssm_beta; }
+};
+struct Alpha {
+    template <class Ms>
+    using matrix = typename Ms::Alpha;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.ssm_alpha; }
+};
+struct SsmOut {
+    template <class Ms>
+    using matrix = typename Ms::SsmOut;
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.ssm_out; }
+};
+struct Output { // the model's, outside the layers
+    template <class Ms>
+    using matrix = typename Ms::Output;
+};
+struct AttnNorm {
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.attn_norm; }
+};
+struct FfnNorm {
+    MK_HOST_DEVICE static constexpr std::uint64_t offset(const auto& w) { return w.ffn_norm; }
+};
+struct OutputNorm {}; // the model's
 } // namespace tensor
 
 // An operation is a type: one step of a phase's work, by every block. effects says what it
 // touches, and how the grid splits each buffer, for configuration C; weights, the bytes of the
 // matrices it streams, read from Ms; one that needs a block of exactly n threads states
 // threads = n. Its body is in ops/, and megakernel.cu's run(op, step) binds it to a layer.
-// In, Out, Res and Keep are buffers, each a template of the configuration; W a matrix of
-// tensor::.
+// In, Out, Res and Keep are buffers, each a template of the configuration; W, Gate and Up
+// matrices of tensor::.
 
 // RMSNorm of In with weight Norm into xs, by every block.
 template <template <MegakernelConfig> class In, class Norm>
@@ -353,15 +408,15 @@ struct Load {
     static constexpr std::uint64_t weights = 0;
 };
 // Out = W xs; the grid's warps split W's rows.
-template <template <class> class W, template <MegakernelConfig> class Out>
+template <class W, template <MegakernelConfig> class Out>
 struct MatVec {
     template <MegakernelConfig C>
     using effects = fusion::Effects<fusion::Wr<Out<C>, fusion::Rows<kWidth<Out<C>>>>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<W<Ms>>;
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename W::template matrix<Ms>>;
 };
 // Out = W xs + Res, and each of Keep = W xs: a warp adds the rows of Res it writes.
-template <template <class> class W, template <MegakernelConfig> class Res,
+template <class W, template <MegakernelConfig> class Res,
           template <MegakernelConfig> class Out, template <MegakernelConfig> class... Keep>
 struct MatVecAdd {
     template <MegakernelConfig C>
@@ -370,16 +425,16 @@ struct MatVecAdd {
                         fusion::Wr<Keep<C>, fusion::Rows<kWidth<Out<C>>>>...,
                         fusion::Wr<Out<C>, fusion::Rows<kWidth<Out<C>>>>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<W<Ms>>;
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename W::template matrix<Ms>>;
 };
 // Out = silu(Gate xs) * (Up xs); a warp does both rows.
-template <template <class> class Gate, template <class> class Up,
-          template <MegakernelConfig> class Out>
+template <class Gate, class Up, template <MegakernelConfig> class Out>
 struct SwiGlu {
     template <MegakernelConfig C>
     using effects = fusion::Effects<fusion::Wr<Out<C>, fusion::Rows<kWidth<Out<C>>>>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<Gate<Ms>, Up<Ms>>;
+    static constexpr std::uint64_t weights =
+        fusion::matrix_bytes<typename Gate::template matrix<Ms>, typename Up::template matrix<Ms>>;
 };
 
 // Attention's first half: every block sums its part of the softmax of one KV head's query
@@ -448,30 +503,30 @@ struct GatedAttentionMerge {
 
 // A gated delta net's (qwen35's) projection to q, k and v and its convolution: the warp that
 // computes row c convolves channel c and owns its state.
-template <template <class> class W>
+template <class W>
 struct ConvProjection {
     template <MegakernelConfig C>
     using effects = fusion::Effects<fusion::Wr<buf::QkvMixed, fusion::Rows<kConvChannels<C>>>,
                                     fusion::Wr<buf::ConvOut<C>, fusion::Rows<kConvChannels<C>>>,
                                     fusion::Up<buf::ConvState<C>, fusion::Rows<kConvChannels<C>>>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<W<Ms>>;
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename W::template matrix<Ms>>;
 };
 // Its write strength of each value head, sigmoid(W xs).
-template <template <class> class W>
+template <class W>
 struct BetaGate {
     template <MegakernelConfig C>
     using effects = fusion::Effects<fusion::Wr<buf::Beta<C>, fusion::Rows<C::Model::n_v_heads>>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<W<Ms>>;
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename W::template matrix<Ms>>;
 };
 // Its decay of each value head, softplus(W xs + dt_bias) * a.
-template <template <class> class W>
+template <class W>
 struct DecayGate {
     template <MegakernelConfig C>
     using effects = fusion::Effects<fusion::Wr<buf::Decay<C>, fusion::Rows<C::Model::n_v_heads>>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<W<Ms>>;
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<typename W::template matrix<Ms>>;
 };
 // The delta rule. The warp that owns row r of the value heads' states, stacked, rewrites it in
 // place and writes output r; it normalizes its head's q and k itself.
@@ -510,7 +565,7 @@ struct Logits {
                                     Fill<buf::WarpLogit>, Fill<buf::WarpToken>,
                                     fusion::Wr<buf::Best, fusion::PerBlock>>;
     template <class Ms>
-    static constexpr std::uint64_t weights = fusion::matrix_bytes<tensor::Output<Ms>>;
+    static constexpr std::uint64_t weights = fusion::matrix_bytes<tensor::Output::matrix<Ms>>;
 };
 // Block 0 picks the step's token from the blocks' best.
 struct Pick {
