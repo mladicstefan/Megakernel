@@ -1,5 +1,6 @@
 #pragma once
 #include "megakernel/ops/device.hpp"
+#include "megakernel/ops/rope.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -10,9 +11,6 @@
 // C++20 only.
 namespace mk {
 namespace {
-// What the kernel derives from the model's numbers, beyond phases.hpp's.
-template <MegakernelConfig C>
-constexpr unsigned kHalf = C::Model::head_dim / 2;
 // Head dimensions one lane of a warp holds.
 template <MegakernelConfig C>
 constexpr unsigned kLaneDims = C::Model::head_dim / warp_size;
@@ -83,18 +81,7 @@ __device__ void attention_part(unsigned kv_head, unsigned member,
         k[t] = k[t] * scale[kGroup<C>] * k_norm[t];
     }
     __syncthreads();
-    if (t < kHalf<C>) { // element t rotates with element t + kHalf<C>
-        const float c = rope[t];
-        const float r = rope[kHalf<C> + t];
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            const float q0  = q[h][t], q1 = q[h][t + kHalf<C>];
-            q[h][t]         = q0 * c - q1 * r;
-            q[h][t + kHalf<C>] = q0 * r + q1 * c;
-        }
-        const float k0 = k[t], k1 = k[t + kHalf<C>];
-        k[t]           = k0 * c - k1 * r;
-        k[t + kHalf<C>]   = k0 * r + k1 * c;
-    }
+    rope_heads<C>(q, k, rope, t);
     __syncthreads();
 
     // Later steps read this position from the cache, so this step uses the same rounded
@@ -236,11 +223,8 @@ __device__ void gated_attention_part(unsigned kv_head, unsigned member,
     using Kv = typename C::Kv;
     using M  = typename C::Model;
     constexpr unsigned kWarpsPerBlock = Grid<C>::warps_per_block;
-    constexpr unsigned kRotHalf       = M::n_rot / 2; // element t turns with t + kRotHalf
     static_assert(Grid<C>::threads == M::head_dim,
                   "a gated attention gives each dimension of a head one thread of the block");
-    static_assert(M::n_rot % 2 == 0 && M::n_rot <= M::head_dim,
-                  "RoPE turns pairs of a head's first n_rot dimensions");
     __shared__ BlockArray<C, buf::AttnQ<C>, float[kGroup<C>][M::head_dim]>        q;
     __shared__ BlockArray<C, buf::AttnK<C>, float[M::head_dim]>                   k;
     __shared__ BlockArray<C, buf::AttnV<C>, float[M::head_dim]>                   v;
@@ -270,18 +254,7 @@ __device__ void gated_attention_part(unsigned kv_head, unsigned member,
     }
     k[t] = k[t] * scale[kGroup<C>] * k_norm[t];
     __syncthreads();
-    if (t < kRotHalf) {
-        const float c = rope[t];
-        const float r = rope[kRotHalf + t];
-        for (unsigned h = 0; h < kGroup<C>; ++h) {
-            const float q0     = q[h][t], q1 = q[h][t + kRotHalf];
-            q[h][t]            = q0 * c - q1 * r;
-            q[h][t + kRotHalf] = q0 * r + q1 * c;
-        }
-        const float k0  = k[t], k1 = k[t + kRotHalf];
-        k[t]            = k0 * c - k1 * r;
-        k[t + kRotHalf] = k0 * r + k1 * c;
-    }
+    rope_heads<C>(q, k, rope, t);
     __syncthreads();
 
     // Later steps read this position from the cache, so this step uses the same rounded
