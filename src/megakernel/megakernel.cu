@@ -5,6 +5,7 @@
 #include "megakernel/delta_net.hpp"
 #include "megakernel/effects.hpp"
 #include "megakernel/ops/device.hpp"
+#include "megakernel/ops/rms_norm.hpp"
 #include "megakernel/phases.hpp"
 #include "megakernel/schedule.hpp"
 
@@ -88,23 +89,6 @@ template <MegakernelConfig C>
 __device__ void load(const float* x, unsigned n, float* xs) {
     for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
         xs[i] = fresh(x + i);
-    }
-    __syncthreads();
-}
-
-// The same, through RMSNorm: xs = x / sqrt(mean(x^2) + eps) * weight.
-template <MegakernelConfig C>
-__device__ void load_normed(const float* x, const float* weight, unsigned n, float* xs,
-                            float* scratch) {
-    float squares = 0;
-    for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
-        xs[i] = fresh(x + i);
-        squares += xs[i] * xs[i];
-    }
-    const float scale =
-        1.0f / sqrtf(block_sum<C>(squares, scratch) / static_cast<float>(n) + C::Model::norm_eps);
-    for (unsigned i = threadIdx.x; i < n; i += Grid<C>::threads) {
-        xs[i] = xs[i] * scale * weight[i];
     }
     __syncthreads();
 }
