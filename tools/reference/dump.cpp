@@ -50,21 +50,84 @@ constexpr Want qwen3_layer[] = {
     {"ffn_out", GGML_OP_MUL_MAT, "ffn_out"},
     {"l_out", GGML_OP_ADD, "l_out"},
 };
+// qwen35's two kinds of layer (src/models/qwen35.cpp, src/models/delta-net-base.cpp). A gated
+// delta net: its projections, the convolution, q and k after their L2 norm, the delta rule's
+// output (a contiguous view of the fused op's result), the gated norm, ssm_out.
+constexpr Want qwen35_delta_net[] = {
+    {"attn_norm", GGML_OP_MUL, "attn_norm"},
+    {"linear_attn_qkv_mixed", GGML_OP_RESHAPE, "qkv_mixed"},
+    {"z", GGML_OP_MUL_MAT, "z"},
+    {"beta", GGML_OP_RESHAPE, "beta"},
+    {"beta_sigmoid", GGML_OP_UNARY, "beta_sigmoid"},
+    {"alpha", GGML_OP_RESHAPE, "alpha"},
+    {"gate", GGML_OP_MUL, "g"},  // softplus(alpha + dt) * a
+    {"conv_output_silu", GGML_OP_UNARY, "conv_out"},
+    {"q_conv_predelta", GGML_OP_SCALE, "q_normed"},
+    {"k_conv_predelta", GGML_OP_SCALE, "k_normed"},
+    {"attn_output", GGML_OP_VIEW, "delta_out"},
+    {"final_output", GGML_OP_RESHAPE, "gated_norm"},
+    {"", GGML_OP_MUL_MAT, "attn_out", "ssm_out"},
+    {"attn_residual", GGML_OP_ADD, "ffn_inp"},
+    {"attn_post_norm", GGML_OP_MUL, "ffn_norm"},
+    {"ffn_gate", GGML_OP_MUL_MAT, "ffn_gate"},
+    {"ffn_up", GGML_OP_MUL_MAT, "ffn_up"},
+    {"ffn_swiglu", GGML_OP_GLU, "ffn_swiglu"},
+    {"ffn_out", GGML_OP_MUL_MAT, "ffn_out"},
+    {"l_out", GGML_OP_ADD, "l_out"},
+};
+// A gated attention: Q and its gate in one projection, attention before and after the gate.
+constexpr Want qwen35_attention[] = {
+    {"attn_norm", GGML_OP_MUL, "attn_norm"},
+    {"Qcur_full", GGML_OP_MUL_MAT, "Qcur_full"},
+    {"Kcur", GGML_OP_MUL_MAT, "Kcur"},
+    {"Vcur", GGML_OP_MUL_MAT, "Vcur"},
+    {"Qcur_normed", GGML_OP_MUL, "Qcur_normed"},
+    {"Kcur_normed", GGML_OP_MUL, "Kcur_normed"},
+    {"Qcur", GGML_OP_ROPE, "Qcur_rope"},
+    {"Kcur", GGML_OP_ROPE, "Kcur_rope"},
+    {"attn_pregate", GGML_OP_RESHAPE, "kqv_pregate"},
+    {"attn_gated", GGML_OP_MUL, "kqv_out"},
+    {"", GGML_OP_MUL_MAT, "attn_out", "attn_output"},
+    {"attn_residual", GGML_OP_ADD, "ffn_inp"},
+    {"attn_post_norm", GGML_OP_MUL, "ffn_norm"},
+    {"ffn_gate", GGML_OP_MUL_MAT, "ffn_gate"},
+    {"ffn_up", GGML_OP_MUL_MAT, "ffn_up"},
+    {"ffn_swiglu", GGML_OP_GLU, "ffn_swiglu"},
+    {"ffn_out", GGML_OP_MUL_MAT, "ffn_out"},
+    {"l_out", GGML_OP_ADD, "l_out"},
+};
 // The names are the architecture's graph's, and a hybrid model's layers are of more than one
 // kind, so an architecture picks each layer's list. Only contiguous nodes are dumped: a list
 // names a whole tensor, never a view of one (qwen35's q_conv is a view of conv_output_silu).
-struct Architecture {
-    const char * name;
-    std::span<const Want> (*layer)(const llama_model * model, int il);
-};
-constexpr Architecture architectures[] = {
-    {"qwen3", [](const llama_model *, int) { return std::span<const Want>{qwen3_layer}; }},
-};
-// llama.cpp's shared graph code names these for every architecture.
+// The nodes outside the layers: llama.cpp's shared graph code names them, and qwen35's graph
+// renames the embedding.
 constexpr Want global_wants[] = {
     {"embd", GGML_OP_GET_ROWS, "embd"},
     {"result_norm", GGML_OP_MUL, "result_norm"},
     {"result_output", GGML_OP_MUL_MAT, "result_output"},
+};
+constexpr Want qwen35_global[] = {
+    {"model.input_embed", GGML_OP_GET_ROWS, "embd"},
+    {"result_norm", GGML_OP_MUL, "result_norm"},
+    {"result_output", GGML_OP_MUL_MAT, "result_output"},
+};
+struct Architecture {
+    const char * name;
+    std::span<const Want> (*layer)(const llama_model * model, int il);
+    std::span<const Want> global;
+};
+constexpr Architecture architectures[] = {
+    {"qwen3", [](const llama_model *, int) { return std::span<const Want>{qwen3_layer}; }, global_wants},
+    // Layer il is attention when (il + 1) % full_attention_interval == 0, as llama.cpp decides.
+    {"qwen35",
+     [](const llama_model * model, int il) {
+         char      buf[16];
+         const int n = llama_model_meta_val_str(model, "qwen35.full_attention_interval", buf, sizeof buf);
+         const int interval = n > 0 && std::atoi(buf) > 0 ? std::atoi(buf) : 4;  // llama.cpp's default
+         return (il + 1) % interval == 0 ? std::span<const Want>{qwen35_attention}
+                                         : std::span<const Want>{qwen35_delta_net};
+     },
+     qwen35_global},
 };
 
 struct Entry {
@@ -77,6 +140,7 @@ struct Entry {
 struct State {
     std::filesystem::path out;
     std::vector<std::span<const Want>> layers;  // what to dump in each layer
+    std::span<const Want> global;               // and outside the layers
     int pos = 0;
     bool dump_layers = true;  // false: only result_output, for generated positions
     int captured = 0;
@@ -101,7 +165,7 @@ const Want * match(const ggml_tensor * t, const State & s, int * layer) {
             }
         }
     }
-    for (const Want & w : global_wants) {
+    for (const Want & w : s.global) {
         if (t->op == w.op && name == w.base) {
             *layer = -1;
             return s.dump_layers || std::strcmp(w.dump, "result_output") == 0 ? &w : nullptr;
@@ -248,6 +312,7 @@ int main(int argc, char ** argv) {
     if (arch == nullptr) return 1;
     State s;
     s.out = argv[3];
+    s.global = arch->global;
     llama_backend_init();
     llama_model * model = llama_model_load_from_file(argv[1], llama_model_default_params());
     if (model == nullptr) return 1;
@@ -278,7 +343,7 @@ int main(int argc, char ** argv) {
     llama_context * ctx = llama_init_from_model(model, cp);
     if (ctx == nullptr) return 1;
 
-    int per_step = static_cast<int>(std::size(global_wants));
+    int per_step = static_cast<int>(s.global.size());
     for (const auto & wants : s.layers) per_step += static_cast<int>(wants.size());
     std::vector<llama_token> argmaxes, generated;
     llama_token tok = prompt[0];

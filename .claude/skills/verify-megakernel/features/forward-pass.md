@@ -151,6 +151,13 @@ Preconditions:
   `forward.cu` (`delta_net_layer`, `gated_attention_layer`), written apart from the
   megakernel's bodies. Its recurrent state (`Decoder::conv_state`, `ssm_state`) is read as zeros
   at position 0, as the KV cache is not read there, so `n_past = 0` starts a sequence over.
+- On Qwen3.5-9B Q4_K_M (its fixture set, its dump; 2026-12-02) `--per-op` is OUTSIDE
+  TOLERANCE, as row H1 of `docs/QWEN35.md` expects: every op but a quantized mat-vec is
+  within 2.4e-6 rel L2 of llama.cpp (the delta rule 4.3e-7, RoPE exact, attention 1.2e-4),
+  and every quantized mat-vec 1.9e-2 to 9.3e-2, because llama.cpp's CPU quantizes the vector
+  to Q8_K first and `LlamaCpuConfig` does not yet. `--compare` without `--per-op` carries that
+  through the layers (up to 0.15 rel L2) and its chain parts from llama.cpp's at position 31,
+  where the dump's best two logits are 0.028 apart.
 - The ctest entries are added only when the dump exists at configure time. After creating
   the dump, rerun `cmake`.
 - A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`), layer
