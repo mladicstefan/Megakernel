@@ -8,6 +8,7 @@
 #include "megakernel/ops/attention.hpp"
 #include "megakernel/ops/delta_rule.hpp"
 #include "megakernel/ops/device.hpp"
+#include "megakernel/ops/gated_rms_norm.hpp"
 #include "megakernel/ops/load.hpp"
 #include "megakernel/ops/logits.hpp"
 #include "megakernel/ops/matvec.hpp"
@@ -254,37 +255,12 @@ __device__ void run(DeltaRulePhase, const Step<C, B>& s) {
 }
 
 // The gated RMSNorm of each value head, by every block as it loads the delta rule's output for
-// ssm_out, a warp per head; block 0 keeps it. Then ssm_out, added to the residual stream.
+// ssm_out; block 0 keeps it. Then ssm_out, added to the residual stream.
 template <MegakernelConfig C, class B>
 __device__ void run(DeltaOutPhase, const Step<C, B>& s) {
-    using M                     = typename C::Model;
-    constexpr unsigned kDim     = M::delta_dim;
-    constexpr unsigned kPerLane = kDim / warp_size;
-    const auto         sum      = [](float x) { return warp_sum(x); };
-    const unsigned     lane     = threadIdx.x % warp_size;
-    const float* const norm     = f32_at(s.base, s.w->ssm_norm);
-    for (unsigned h = threadIdx.x / warp_size; h < M::n_v_heads; h += Grid<C>::warps_per_block) {
-        float x[kPerLane];
-        float w[kPerLane];
-        float z[kPerLane];
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            const unsigned d = lane + i * warp_size;
-            x[i]             = fresh(s.in->delta_out + h * kDim + d);
-            w[i]             = norm[d];
-            z[i]             = fresh(s.in->z + h * kDim + d);
-        }
-        gated_rms_norm(x, w, z, kDim, M::norm_eps, sum);
-        for (unsigned i = 0; i < kPerLane; ++i) {
-            s.xs[h * kDim + lane + i * warp_size] = x[i];
-        }
-    }
-    __syncthreads();
+    gated_norm_heads<C>(s.in->delta_out, s.in->z, f32_at(s.base, s.w->ssm_norm), s.xs,
+                        s.out->gated_norm);
     auto* const a = s.out;
-    if (blockIdx.x == 0) {
-        for (unsigned i = threadIdx.x; i < kValueDim<C>; i += Grid<C>::threads) {
-            a->gated_norm[i] = s.xs[i];
-        }
-    }
     const float* const x = s.x;
     for_rows<C>(typename B::SsmOut{s.w->ssm_out}, s.base, s.xs, [a, x](unsigned r, float y) {
         a->attn_out[r] = y;
