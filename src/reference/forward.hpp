@@ -11,8 +11,8 @@
 #include <span>
 #include <variant>
 
-// The reference forward pass: one decode step of Qwen3 as a sequence of plain kernels, one
-// per op, with FP32 arithmetic over the BF16 weights. It is the correctness oracle for the
+// The reference forward pass: one decode step of the model as a sequence of plain kernels,
+// one per op, with FP32 arithmetic over the weights in their formats. It is the correctness oracle for the
 // megakernel, so it keeps every intermediate (its Trace) and favours clarity over speed. nvcc
 // compiles this header: C++20 only.
 namespace mk {
@@ -42,7 +42,11 @@ struct Decoder {
     // [slot][position][KV head][head_dim]: a slot for each layer whose kind keeps a KV cache.
     std::unique_ptr<typename C::Kv::Bits, CudaFree> k_cache;
     std::unique_ptr<typename C::Kv::Bits, CudaFree> v_cache;
-    std::unique_ptr<float, CudaFree> rope;   // [position]: head_dim/2 cosines, then sines
+    // [slot][values] of each recurrent state, a slot for each layer whose kind keeps one: the
+    // convolution's and the delta rule's (megakernel/phases.hpp). Null for a model without.
+    std::unique_ptr<float, CudaFree> conv_state;
+    std::unique_ptr<float, CudaFree> ssm_state;
+    std::unique_ptr<float, CudaFree> rope;   // [position]: n_rot/2 cosines, then sines
     std::unique_ptr<float, CudaFree> scores; // attention scratch, [query head][position]
     std::unique_ptr<Trace<Model>, CudaFree> operands; // for decode_from; null until it is used
 

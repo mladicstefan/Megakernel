@@ -23,7 +23,7 @@ exactly the steps they affect.
   `general.architecture` exactly, wherever the key is in the file. The project's reader
   reads it: CMake compiles `gguf_architecture` from the reader's sources at the first
   configure (about 2.5 s, and again when they change) and runs it on every configure. A
-  name of `[a-z0-9_]` whose header `src/arch/<name>.hpp` exists (`qwen3`) gets the decoders,
+  name of `[a-z0-9_]` whose header `src/arch/<name>.hpp` exists (`qwen3`, `qwen35`) gets the decoders,
   `forward_pass` and `forward`, built for the type that header names `ArchModel`; no
   `CMakeLists.txt` line names an architecture. Any other name, or none, prints `No forward
   pass for this architecture: only the engine is built`; a name outside `[a-z0-9_]`, such

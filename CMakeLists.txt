@@ -266,9 +266,10 @@ gtest_discover_tests(smoke_test)
 # count, the megakernel's schedule, effect proofs and phase declarations, and the model
 # concept. No GPU and no model.
 add_executable(host_test tests/weights/checksum_test.cpp tests/base/numeric_test.cpp
-  tests/reference/compare_test.cpp tests/reference/trace_test.cpp tests/decode/positions_test.cpp
-  tests/megakernel/schedule_test.cpp tests/megakernel/effects_test.cpp
-  tests/megakernel/phases_test.cpp tests/megakernel/cost_test.cpp
+  tests/reference/compare_test.cpp tests/reference/trace_test.cpp tests/reference/rope_test.cpp
+  tests/decode/positions_test.cpp tests/megakernel/schedule_test.cpp
+  tests/megakernel/effects_test.cpp tests/megakernel/phases_test.cpp
+  tests/megakernel/cost_test.cpp tests/megakernel/delta_net_test.cpp
   tests/config/model_spec_test.cpp tests/config/gpu_catalogue_test.cpp
   tests/config/weight_format_test.cpp)
 target_include_directories(host_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -328,6 +329,25 @@ add_test(NAME grid.names_the_shared_memory_a_block_may_opt_in_to COMMAND ${CMAKE
 set_tests_properties(grid.names_the_shared_memory_a_block_may_opt_in_to PROPERTIES
   PASS_REGULAR_EXPRESSION
   "a block needs more shared memory than it may opt in to, the GPU's max_dynamic_shared_bytes")
+# arch/qwen35.hpp over a made-up model.hpp: it compiles, and each fact it proves, broken, fails
+# with the message that names the tensor or the key. The made-up header comes before GEN_DIR,
+# which holds the build's own model.hpp in a build for a model.
+set(qwen35_compile ${CMAKE_CXX_COMPILER} -std=c++20 -fsyntax-only
+  -I${CMAKE_SOURCE_DIR}/tests/arch/neg -I${CMAKE_SOURCE_DIR}/src -I${GEN_DIR}
+  -DMK_GPU=${MK_GPU_TYPE} -DMK_N_CTX=${MK_N_CTX} ${CMAKE_SOURCE_DIR}/tests/arch/neg/qwen35.cpp)
+add_test(NAME arch.qwen35_proves_a_made_up_model COMMAND ${qwen35_compile})
+add_test(NAME arch.qwen35_names_a_tensor_of_the_wrong_shape
+  COMMAND ${qwen35_compile} -DQWEN35_QKV_ROWS=255)
+set_tests_properties(arch.qwen35_names_a_tensor_of_the_wrong_shape PROPERTIES
+  PASS_REGULAR_EXPRESSION "DeltaNetLayersHold<.*attn_qkv.weight is not a matrix")
+add_test(NAME arch.qwen35_names_a_tensor_of_the_other_kind
+  COMMAND ${qwen35_compile} -DQWEN35_ATTENTION_IN_DELTA_NET)
+set_tests_properties(arch.qwen35_names_a_tensor_of_the_other_kind PROPERTIES
+  PASS_REGULAR_EXPRESSION "a gated delta-net layer has a tensor of attention: attn_q")
+add_test(NAME arch.qwen35_refuses_kinds_against_the_attention_interval
+  COMMAND ${qwen35_compile} -DQWEN35_INTERVAL)
+set_tests_properties(arch.qwen35_refuses_kinds_against_the_attention_interval PROPERTIES
+  PASS_REGULAR_EXPRESSION "tensors make it a gated delta net where full_attention_interval makes it attention")
 # A tensor whose dtype has no format stops the build at the registry, which names the dtype in
 # its instantiation; the architecture's assertion then names the tensor.
 add_test(NAME formats.refuses_a_dtype_with_no_format COMMAND ${CMAKE_CXX_COMPILER} -std=c++20
@@ -411,7 +431,11 @@ if(TARGET forward)
   target_include_directories(megakernel_test SYSTEM PRIVATE
     ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_compile_definitions(megakernel_test PRIVATE MODEL_GGUF="${MODEL_GGUF}")
-  gtest_discover_tests(megakernel_test PROPERTIES TIMEOUT 120)
+  # Each step streams the weights, so the time grows with the file: 120 s, and 120 more for each
+  # whole GB. Measured: Qwen3-0.6B BF16 (1.5 GB) 27 s, Qwen3.5-9B Q4_K_M (5.7 GB) 356 s.
+  file(SIZE ${MODEL_GGUF} model_bytes)
+  math(EXPR watchdog_timeout "120 * (1 + ${model_bytes} / 1000000000)")
+  gtest_discover_tests(megakernel_test PROPERTIES TIMEOUT ${watchdog_timeout})
 endif()
 
 if(fixtures)

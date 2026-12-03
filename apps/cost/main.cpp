@@ -62,8 +62,8 @@ int main(int argc, char** argv) {
 
     std::println("cost       {}, {} blocks, {} barriers a step, positions 0 to {}", G::name,
                  kShape.blocks, mk::fusion::barriers(Step{}), steps - 1);
-    std::println("traffic    {} B of weights, {} B of KV cache at position {}, {} B read again "
-                 "by every block (not priced)",
+    std::println("traffic    {} B of weights, {} B of state (KV cache and recurrent state) at "
+                 "position {}, {} B read again by every block (not priced)",
                  last.weights, last.state, steps - 1, last.rereads);
     if (!bound.known()) {
         std::println("bound      unmeasured: {} has no peak DRAM rate", G::name);

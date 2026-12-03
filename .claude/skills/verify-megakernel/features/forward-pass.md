@@ -4,7 +4,7 @@ A user runs `forward <tokens.txt>` and gets the token IDs that the reference CUD
 pass generates greedily after the prompt. With `--compare <dump-dir>` it also checks every
 intermediate tensor and the logits against a dump that `tools/reference/run.sh` made with
 llama.cpp, prints the worst difference per tensor name, and exits 1 when a limit is
-exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
+exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` or a `qwen35` model.
 
 ## Sub-features
 
@@ -22,7 +22,8 @@ exceeded. The target exists only when `MODEL_GGUF` is a `qwen3` model.
   llama.cpp's CPU rounding reproduced, for the 14 prompt positions. Limits: rel L2 5e-4,
   1-cosine 1e-7, KL 1e-9 nats.
 - `fwd-deterministic`: two runs print the same lines, apart from the `decode:` timing.
-- `fwd-arch-gate`: configuring for a GGUF whose `general.architecture` is not `qwen3`
+- `fwd-arch-gate`: configuring for a GGUF whose `general.architecture` is neither `qwen3`
+  nor `qwen35`
   prints `No forward pass for this architecture` and builds the engine without `forward`.
   A qwen3 file gets `forward` wherever the key is in the file (see `build-arch` in
   [build-integration.md](./build-integration.md)).
@@ -144,8 +145,12 @@ Preconditions:
   difference is 0.16 and the smallest gap between llama.cpp's best two tokens is 0.13.
 - CMake reads `general.architecture` with the project's reader at configure time, and
   builds the decoders for the `ArchModel` that `src/arch/<architecture>.hpp` names: `Qwen3`
-  (`src/arch/qwen3.hpp`) for `qwen3`. A stale configure
-  cannot build the wrong pass: `qwen3.hpp` has a `static_assert` on the architecture.
+  (`src/arch/qwen3.hpp`) for `qwen3`, `Qwen35` (`src/arch/qwen35.hpp`) for `qwen35`. A stale
+  configure cannot build the wrong pass: each header has a `static_assert` on the architecture.
+- A qwen35 layer is a gated delta net or a gated attention, each one kernel an op in
+  `forward.cu` (`delta_net_layer`, `gated_attention_layer`), written apart from the
+  megakernel's bodies. Its recurrent state (`Decoder::conv_state`, `ssm_state`) is read as zeros
+  at position 0, as the KV cache is not read there, so `n_past = 0` starts a sequence over.
 - The ctest entries are added only when the dump exists at configure time. After creating
   the dump, rerun `cmake`.
 - A matrix is read in the format its dtype selects (`src/config/weight_format.hpp`), layer

@@ -3,19 +3,21 @@
 #include "base/cuda_try.hpp"
 #include "base/numeric.hpp"
 #include "megakernel/phases.hpp"
+#include "reference/rope.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <type_traits>
 #include <vector>
 
 namespace mk {
 namespace {
-// RoPE rotates element i with i + kHalf.
+// RoPE turns element i with i + kHalf, for i below kHalf: the first n_rot dimensions of a head.
 template <ModelSpec M>
-constexpr unsigned kHalf = M::head_dim / 2;
+constexpr unsigned kHalf = M::n_rot / 2;
 // Cache entries per layer and position, and per layer.
 template <ModelSpec M>
 constexpr std::size_t kKvPerPos = std::size_t{M::n_head_kv} * M::head_dim;
@@ -95,8 +97,9 @@ __global__ void matvec_kernel(Mat m, const std::byte* base, const float* x, floa
     y[r] = sum;
 }
 
-// RoPE on each head of x, pairing element i with element i + head_dim/2 (ggml's NEOX type).
-// cos_sin is this position's row of the table: the cosines, then the sines.
+// RoPE on each head of x, pairing element i with element i + n_rot/2 (ggml's NEOX type), and
+// copying the dimensions past n_rot. cos_sin is this position's row of the table: the cosines,
+// then the sines.
 template <ModelSpec M>
 __global__ void rope_kernel(const float* x, const float* cos_sin, float* y, unsigned heads) {
     const unsigned t = thread_index();
@@ -110,6 +113,11 @@ __global__ void rope_kernel(const float* x, const float* cos_sin, float* y, unsi
     const float    s   = cos_sin[kHalf<M> + i];
     out[i]             = in[i] * c - in[i + kHalf<M>] * s;
     out[i + kHalf<M>]  = in[i] * s + in[i + kHalf<M>] * c;
+    if constexpr (M::n_rot < M::head_dim) {
+        for (unsigned d = M::n_rot + i; d < M::head_dim; d += kHalf<M>) {
+            out[d] = in[d];
+        }
+    }
 }
 
 // Writes this position's K and V into its slot of the cache, in the cache's format.
@@ -218,6 +226,146 @@ __global__ void add_kernel(const float* a, const float* b, float* y, unsigned n)
     }
 }
 
+// A gated attention's output (qwen35's): y = x * sigmoid(gate), each head's gate the second
+// half of its 2 x head_dim values in qg.
+template <ModelSpec M>
+__global__ void gate_kernel(const float* x, const float* qg, float* y) {
+    const unsigned i = thread_index();
+    if (i < M::n_head * M::head_dim) {
+        const float g = qg[(i / M::head_dim) * 2 * M::head_dim + M::head_dim + i % M::head_dim];
+        y[i]          = x[i] * (1.0f / (1.0f + expf(-g)));
+    }
+}
+
+// A gated delta net's widths (qwen35's): q and k, v, and the convolution's channels.
+template <ModelSpec M>
+constexpr unsigned kKeys = M::n_k_heads * M::delta_dim;
+template <ModelSpec M>
+constexpr unsigned kValues = M::n_v_heads * M::delta_dim;
+template <ModelSpec M>
+constexpr unsigned kChannels = 2 * kKeys<M> + kValues<M>;
+
+// beta = sigmoid(x), a value head each.
+template <ModelSpec M>
+__global__ void sigmoid_kernel(const float* x, float* y) {
+    const unsigned h = thread_index();
+    if (h < M::n_v_heads) {
+        y[h] = 1.0f / (1.0f + expf(-x[h]));
+    }
+}
+
+// g = softplus(alpha + dt_bias) * a, the log of each value head's decay. ggml's softplus is
+// x itself past 20.
+template <ModelSpec M>
+__global__ void decay_kernel(const float* alpha, const float* dt_bias, const float* a, float* g) {
+    const unsigned h = thread_index();
+    if (h < M::n_v_heads) {
+        const float x = alpha[h] + dt_bias[h];
+        g[h]          = (x > 20.0f ? x : log1pf(expf(x))) * a[h];
+    }
+}
+
+// ggml's ssm_conv and SiLU, one thread per channel c: the window is the channel's
+// conv_kernel - 1 kept inputs, oldest first, then x[c], each times its tap of the channel's
+// filter. The window's last conv_kernel - 1 values are kept for the next step. At position 0
+// the kept inputs are zeros: a sequence starts from a zero state.
+template <ModelSpec M>
+__global__ void conv_kernel(const float* x, const float* filter, float* kept, bool start,
+                            float* y) {
+    constexpr unsigned kTaps = M::conv_kernel;
+    const unsigned     c     = thread_index();
+    if (c >= kChannels<M>) {
+        return;
+    }
+    float window[kTaps];
+    for (unsigned i = 0; i + 1 < kTaps; ++i) {
+        window[i] = start ? 0.0f : kept[c * (kTaps - 1) + i];
+    }
+    window[kTaps - 1] = x[c];
+    float sum         = 0;
+    for (unsigned i = 0; i < kTaps; ++i) {
+        sum += window[i] * filter[c * kTaps + i];
+    }
+    for (unsigned i = 0; i + 1 < kTaps; ++i) {
+        kept[c * (kTaps - 1) + i] = window[i + 1];
+    }
+    y[c] = sum / (1.0f + expf(-sum));
+}
+
+// llama.cpp's L2 norm of each head of delta_dim in x, one block per head: RMSNorm with
+// eps / delta_dim, then scaled by 1 / sqrt(delta_dim) (src/models/models.h).
+template <ModelSpec M>
+__global__ void l2_norm_kernel(const float* x, float* y) {
+    __shared__ float scale;
+    const float      n  = static_cast<float>(M::delta_dim);
+    const float*     in = x + blockIdx.x * M::delta_dim;
+    if (threadIdx.x == 0) {
+        float sum = 0;
+        for (unsigned i = 0; i < M::delta_dim; ++i) {
+            sum += in[i] * in[i];
+        }
+        scale = 1.0f / sqrtf(sum / n + M::norm_eps / n);
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < M::delta_dim; i += blockDim.x) {
+        y[blockIdx.x * M::delta_dim + i] = in[i] * scale * (1.0f / sqrtf(n));
+    }
+}
+
+// ggml's gated_delta_net for one token, one thread per row r of the stacked states: row
+// r % delta_dim of value head h = r / delta_dim, which reads the q and k of key head
+// h % n_k_heads. The row decays by exp(g[h]), moves by beta[h] towards v[r] along k, and gives
+// the output (row . q) / sqrt(delta_dim). At position 0 the state is zeros.
+template <ModelSpec M>
+__global__ void delta_rule_kernel(const float* q, const float* k, const float* v,
+                                  const float* beta, const float* g, float* state, bool start,
+                                  float* out) {
+    constexpr unsigned n = M::delta_dim;
+    const unsigned     r = thread_index();
+    if (r >= kValues<M>) {
+        return;
+    }
+    const unsigned h     = r / n;
+    float*         row   = state + std::size_t{r} * n;
+    const float*   qh    = q + (h % M::n_k_heads) * n;
+    const float*   kh    = k + (h % M::n_k_heads) * n;
+    const float    decay = expf(g[h]);
+    float          sk    = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        row[i] = (start ? 0.0f : row[i]) * decay;
+        sk += row[i] * kh[i];
+    }
+    const float delta = (v[r] - sk) * beta[h];
+    for (unsigned i = 0; i < n; ++i) {
+        row[i] += kh[i] * delta;
+    }
+    float sq = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        sq += row[i] * qh[i];
+    }
+    out[r] = sq * (1.0f / sqrtf(static_cast<float>(n)));
+}
+
+// The gated RMSNorm, one block per value head: x / sqrt(mean(x^2) + eps) * weight, times
+// silu(z).
+template <ModelSpec M>
+__global__ void gated_norm_kernel(const float* x, const float* z, const float* weight, float* y) {
+    __shared__ float scale;
+    const float*     in = x + blockIdx.x * M::delta_dim;
+    if (threadIdx.x == 0) {
+        float sum = 0;
+        for (unsigned i = 0; i < M::delta_dim; ++i) {
+            sum += in[i] * in[i];
+        }
+        scale = 1.0f / sqrtf(sum / static_cast<float>(M::delta_dim) + M::norm_eps);
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < M::delta_dim; i += blockDim.x) {
+        const float zi = z[blockIdx.x * M::delta_dim + i];
+        y[blockIdx.x * M::delta_dim + i] = in[i] * scale * weight[i] * (zi / (1.0f + expf(-zi)));
+    }
+}
+
 // y = silu(gate) * up.
 __global__ void swiglu_kernel(const float* gate, const float* up, float* y, unsigned n) {
     const unsigned i = thread_index();
@@ -247,6 +395,120 @@ cudaError_t device_new(std::unique_ptr<T, CudaFree>& out, std::size_t count) {
     return e;
 }
 
+// What one layer of the step works on: the operands from in, the results into out, x the
+// stream entering the layer.
+template <DecoderConfig C>
+struct LayerStep {
+    using M = typename C::Model;
+    Decoder<C>&                   d;
+    const model::Layer&           L;
+    const typename M::LayerTrace* in;
+    typename M::LayerTrace*       out;
+    const float*                  x;
+};
+
+// The feed-forward network, after a norm with `norm`, and its residual.
+template <DecoderConfig C, class B>
+void ffn(const LayerStep<C>& s, const Tensor& norm) {
+    using M                     = typename C::Model;
+    constexpr unsigned kThreads = C::reference_threads;
+    const Weights      w        = s.d.weights;
+    const auto&        L        = s.L;
+    const auto* const  i        = s.in;
+    auto* const        a        = s.out;
+    rms_norm<C>(w, norm, i->ffn_inp, a->ffn_norm, 1);
+    matvec<C, typename B::Gate>(w, L.gate, i->ffn_norm, a->ffn_gate);
+    matvec<C, typename B::Up>(w, L.up, i->ffn_norm, a->ffn_up);
+    swiglu_kernel<<<blocks<C>(M::n_ff), kThreads>>>(i->ffn_gate, i->ffn_up, a->ffn_swiglu,
+                                                    M::n_ff);
+    matvec<C, typename B::Down>(w, L.down, i->ffn_swiglu, a->ffn_out);
+    add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->ffn_out, i->ffn_inp, a->l_out, M::n_embd);
+}
+
+// Whether every layer is qwen3's: attention, then the network after ffn_norm.
+template <class... Rs>
+constexpr bool qwen3_layers(LayerRuns<Rs...>) {
+    return (std::is_same_v<typename Rs::kind::Phases, LayerPhases> && ...);
+}
+
+// qwen35's gated attention layer: qwen3's attention on the Q half of each head of the Q
+// projection, with RoPE on the first n_rot dimensions (rope is this position's row), over
+// n_kv positions, and its output times the sigmoid of the other half, the gate. Then the
+// network after post_attention_norm.
+template <DecoderConfig C, class B>
+void gated_attention_layer(const LayerStep<C>& s, typename C::Kv::Bits* k_cache,
+                           typename C::Kv::Bits* v_cache, const float* rope, unsigned n_kv) {
+    using M                     = typename C::Model;
+    constexpr unsigned kThreads = C::reference_threads;
+    const Weights      w        = s.d.weights;
+    const auto&        L        = s.L;
+    const auto* const  i        = s.in;
+    auto* const        a        = s.out;
+    const unsigned     pos      = s.d.n_past;
+    rms_norm<C>(w, L.attn_norm, s.x, a->attn_norm, 1);
+    matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur_full);
+    matvec<C, typename B::K>(w, L.k, i->attn_norm, a->Kcur);
+    matvec<C, typename B::V>(w, L.v, i->attn_norm, a->Vcur);
+    for (unsigned h = 0; h < M::n_head; ++h) { // the Q half of head h
+        rms_norm<C>(w, L.q_norm, i->Qcur_full + h * 2 * M::head_dim,
+                    a->Qcur_normed + h * M::head_dim, 1);
+    }
+    rms_norm<C>(w, L.k_norm, i->Kcur, a->Kcur_normed, M::n_head_kv);
+    rope_kernel<M><<<blocks<C>(M::n_head * kHalf<M>), kThreads>>>(i->Qcur_normed, rope,
+                                                                   a->Qcur_rope, M::n_head);
+    rope_kernel<M><<<blocks<C>(M::n_head_kv * kHalf<M>), kThreads>>>(i->Kcur_normed, rope,
+                                                                      a->Kcur_rope, M::n_head_kv);
+    store_kv_kernel<M, typename C::Kv><<<blocks<C>(kKvPerPos<M>), kThreads>>>(
+        i->Kcur_rope, i->Vcur, k_cache + pos * kKvPerPos<M>, v_cache + pos * kKvPerPos<M>);
+    attention_kernel<C><<<M::n_head, kThreads>>>(i->Qcur_rope, k_cache, v_cache, n_kv,
+                                                 s.d.scores.get(), a->kqv_pregate);
+    gate_kernel<M><<<blocks<C>(M::n_head * M::head_dim), kThreads>>>(i->kqv_pregate,
+                                                                      i->Qcur_full, a->kqv_out);
+    matvec<C, typename B::O>(w, L.o, i->kqv_out, a->attn_out);
+    add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->attn_out, s.x, a->ffn_inp, M::n_embd);
+    ffn<C, B>(s, L.post_attention_norm);
+}
+
+// qwen35's gated delta-net layer, layer l of run R, its recurrent state in its slot of each.
+// Then the network after post_attention_norm.
+template <DecoderConfig C, class R>
+void delta_net_layer(const LayerStep<C>& s, std::size_t l) {
+    using M                      = typename C::Model;
+    using B                      = typename R::kind;
+    using Conv                   = buf::ConvState<Phased<C>>;
+    using Ssm                    = buf::SsmState<Phased<C>>;
+    constexpr unsigned kThreads  = C::reference_threads;
+    const std::size_t  conv_slot = l - R::first + first_slot<Phased<C>, Conv, R>;
+    const std::size_t  ssm_slot  = l - R::first + first_slot<Phased<C>, Ssm, R>;
+    float* const       conv = s.d.conv_state.get() + conv_slot * (Conv::bytes / sizeof(float));
+    float* const       ssm  = s.d.ssm_state.get() + ssm_slot * (Ssm::bytes / sizeof(float));
+    const Weights      w    = s.d.weights;
+    const auto&        L    = s.L;
+    const auto* const  i        = s.in;
+    auto* const        a        = s.out;
+    const bool         start    = s.d.n_past == 0; // a sequence starts from a zero state
+    rms_norm<C>(w, L.attn_norm, s.x, a->attn_norm, 1);
+    matvec<C, typename B::Qkv>(w, L.attn_qkv, i->attn_norm, a->qkv_mixed);
+    matvec<C, typename B::Z>(w, L.attn_gate, i->attn_norm, a->z);
+    matvec<C, typename B::Beta>(w, L.ssm_beta, i->attn_norm, a->beta);
+    matvec<C, typename B::Alpha>(w, L.ssm_alpha, i->attn_norm, a->alpha);
+    sigmoid_kernel<M><<<blocks<C>(M::n_v_heads), kThreads>>>(i->beta, a->beta_sigmoid);
+    decay_kernel<M><<<blocks<C>(M::n_v_heads), kThreads>>>(i->alpha, f32(w, L.ssm_dt_bias),
+                                                           f32(w, L.ssm_a), a->g);
+    conv_kernel<M><<<blocks<C>(kChannels<M>), kThreads>>>(i->qkv_mixed, f32(w, L.ssm_conv1d), conv,
+                                                         start, a->conv_out);
+    l2_norm_kernel<M><<<M::n_k_heads, kThreads>>>(i->conv_out, a->q_normed);
+    l2_norm_kernel<M><<<M::n_k_heads, kThreads>>>(i->conv_out + kKeys<M>, a->k_normed);
+    delta_rule_kernel<M><<<blocks<C>(kValues<M>), kThreads>>>(
+        i->q_normed, i->k_normed, i->conv_out + 2 * kKeys<M>, i->beta_sigmoid, i->g, ssm, start,
+        a->delta_out);
+    gated_norm_kernel<M><<<M::n_v_heads, kThreads>>>(i->delta_out, i->z, f32(w, L.ssm_norm),
+                                                     a->gated_norm);
+    matvec<C, typename B::SsmOut>(w, L.ssm_out, i->gated_norm, a->attn_out);
+    add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->attn_out, s.x, a->ffn_inp, M::n_embd);
+    ffn<C, B>(s, L.post_attention_norm);
+}
+
 // One step. Every op writes its result into the trace, and takes its operands from in: the
 // trace itself in a normal step, or another implementation's trace of the same position.
 template <DecoderConfig C>
@@ -260,49 +522,67 @@ std::optional<CudaError> step(Decoder<C>& d, Token<typename C::Model> token,
     const unsigned     n_kv     = d.n_past + 1; // attention sees this position too
     // t and in point at device memory: the host only forms addresses in them.
     Trace<M>* const    t    = d.trace.get();
-    const float* const rope = d.rope.get() + std::size_t{d.n_past} * M::head_dim;
+    const float* const rope = d.rope.get() + std::size_t{d.n_past} * M::n_rot;
 
     embed_kernel<M><<<blocks<C>(M::n_embd), kThreads>>>(
         typename M::Embd{M::token_embd.offset}.row(w.base, token.id), t->embd);
     const float* x = in->embd; // the residual stream
-    // Each layer reads its matrices through its own kind, B, and keeps its cache in its slot.
-    for_each_layer(typename M::Runs{}, [&]<class R>(std::type_identity<R>, std::size_t l) {
-        using B                                     = typename R::kind;
-        const std::size_t                   slot    = l - R::first + kKvFirstSlot<C, R>;
-        const auto&                         L       = M::layers[l];
-        typename M::LayerTrace* const       a       = &t->layers[l];
-        const typename M::LayerTrace* const i       = &in->layers[l];
-        typename Kv::Bits* const            k_cache = d.k_cache.get() + slot * kKvPerLayer<C>;
-        typename Kv::Bits* const            v_cache = d.v_cache.get() + slot * kKvPerLayer<C>;
+    // Each layer reads its matrices through its own kind, B, and keeps its state in its slot.
+    // qwen35's kinds of layer, each a function of its own:
+    if constexpr (!qwen3_layers(typename M::Runs{})) {
+        for_each_layer(typename M::Runs{}, [&]<class R>(std::type_identity<R>, std::size_t l) {
+            using B = typename R::kind;
+            const LayerStep<C> s{d, M::layers[l], &in->layers[l], &t->layers[l], x};
+            if constexpr (std::is_same_v<typename B::Phases, DeltaNetPhases>) {
+                delta_net_layer<C, R>(s, l);
+            } else {
+                static_assert(std::is_same_v<typename B::Phases, GatedAttentionPhases>,
+                              "the reference pass has no layer for this kind's phases");
+                const std::size_t slot = l - R::first + kKvFirstSlot<C, R>;
+                gated_attention_layer<C, B>(s, d.k_cache.get() + slot * kKvPerLayer<C>,
+                                            d.v_cache.get() + slot * kKvPerLayer<C>, rope, n_kv);
+            }
+            x = in->layers[l].l_out;
+        });
+    } else { // and qwen3's
+        for_each_layer(typename M::Runs{}, [&]<class R>(std::type_identity<R>, std::size_t l) {
+            using B                                     = typename R::kind;
+            const std::size_t                   slot    = l - R::first + kKvFirstSlot<C, R>;
+            const auto&                         L       = M::layers[l];
+            typename M::LayerTrace* const       a       = &t->layers[l];
+            const typename M::LayerTrace* const i       = &in->layers[l];
+            typename Kv::Bits* const            k_cache = d.k_cache.get() + slot * kKvPerLayer<C>;
+            typename Kv::Bits* const            v_cache = d.v_cache.get() + slot * kKvPerLayer<C>;
 
-        rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
-        matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur);
-        matvec<C, typename B::K>(w, L.k, i->attn_norm, a->Kcur);
-        matvec<C, typename B::V>(w, L.v, i->attn_norm, a->Vcur);
-        rms_norm<C>(w, L.q_norm, i->Qcur, a->Qcur_normed, M::n_head);
-        rms_norm<C>(w, L.k_norm, i->Kcur, a->Kcur_normed, M::n_head_kv);
-        rope_kernel<M><<<blocks<C>(M::n_head * kHalf<M>), kThreads>>>(i->Qcur_normed, rope,
-                                                                       a->Qcur_rope, M::n_head);
-        rope_kernel<M><<<blocks<C>(M::n_head_kv * kHalf<M>), kThreads>>>(
-            i->Kcur_normed, rope, a->Kcur_rope, M::n_head_kv);
-        store_kv_kernel<M, Kv><<<blocks<C>(kKvPerPos<M>), kThreads>>>(
-            i->Kcur_rope, i->Vcur, k_cache + d.n_past * kKvPerPos<M>,
-            v_cache + d.n_past * kKvPerPos<M>);
-        attention_kernel<C><<<M::n_head, kThreads>>>(i->Qcur_rope, k_cache, v_cache, n_kv,
-                                                     d.scores.get(), a->kqv_out);
-        matvec<C, typename B::O>(w, L.o, i->kqv_out, a->attn_out);
-        add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->attn_out, x, a->ffn_inp, M::n_embd);
+            rms_norm<C>(w, L.attn_norm, x, a->attn_norm, 1);
+            matvec<C, typename B::Q>(w, L.q, i->attn_norm, a->Qcur);
+            matvec<C, typename B::K>(w, L.k, i->attn_norm, a->Kcur);
+            matvec<C, typename B::V>(w, L.v, i->attn_norm, a->Vcur);
+            rms_norm<C>(w, L.q_norm, i->Qcur, a->Qcur_normed, M::n_head);
+            rms_norm<C>(w, L.k_norm, i->Kcur, a->Kcur_normed, M::n_head_kv);
+            rope_kernel<M><<<blocks<C>(M::n_head * kHalf<M>), kThreads>>>(i->Qcur_normed, rope,
+                                                                           a->Qcur_rope, M::n_head);
+            rope_kernel<M><<<blocks<C>(M::n_head_kv * kHalf<M>), kThreads>>>(
+                i->Kcur_normed, rope, a->Kcur_rope, M::n_head_kv);
+            store_kv_kernel<M, Kv><<<blocks<C>(kKvPerPos<M>), kThreads>>>(
+                i->Kcur_rope, i->Vcur, k_cache + d.n_past * kKvPerPos<M>,
+                v_cache + d.n_past * kKvPerPos<M>);
+            attention_kernel<C><<<M::n_head, kThreads>>>(i->Qcur_rope, k_cache, v_cache, n_kv,
+                                                         d.scores.get(), a->kqv_out);
+            matvec<C, typename B::O>(w, L.o, i->kqv_out, a->attn_out);
+            add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->attn_out, x, a->ffn_inp, M::n_embd);
 
-        rms_norm<C>(w, L.ffn_norm, i->ffn_inp, a->ffn_norm, 1);
-        matvec<C, typename B::Gate>(w, L.gate, i->ffn_norm, a->ffn_gate);
-        matvec<C, typename B::Up>(w, L.up, i->ffn_norm, a->ffn_up);
-        swiglu_kernel<<<blocks<C>(M::n_ff), kThreads>>>(i->ffn_gate, i->ffn_up, a->ffn_swiglu,
-                                                        M::n_ff);
-        matvec<C, typename B::Down>(w, L.down, i->ffn_swiglu, a->ffn_out);
-        add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->ffn_out, i->ffn_inp, a->l_out,
-                                                       M::n_embd);
-        x = i->l_out;
-    });
+            rms_norm<C>(w, L.ffn_norm, i->ffn_inp, a->ffn_norm, 1);
+            matvec<C, typename B::Gate>(w, L.gate, i->ffn_norm, a->ffn_gate);
+            matvec<C, typename B::Up>(w, L.up, i->ffn_norm, a->ffn_up);
+            swiglu_kernel<<<blocks<C>(M::n_ff), kThreads>>>(i->ffn_gate, i->ffn_up, a->ffn_swiglu,
+                                                            M::n_ff);
+            matvec<C, typename B::Down>(w, L.down, i->ffn_swiglu, a->ffn_out);
+            add_kernel<<<blocks<C>(M::n_embd), kThreads>>>(i->ffn_out, i->ffn_inp, a->l_out,
+                                                           M::n_embd);
+            x = i->l_out;
+        });
+    }
     rms_norm<C>(w, M::output_norm, x, t->result_norm, 1);
     matvec<C, typename M::Output>(w, M::output, in->result_norm, t->result_output);
 
@@ -323,20 +603,24 @@ std::variant<Decoder<C>, CudaError> Decoder<C>::make(Weights weights) {
     // Out here kKvPerPos would also name the megakernel's, from phases.hpp.
     MK_TRY(device_new(d.k_cache, kKvSlots<C> * kKvPerLayer<C>));
     MK_TRY(device_new(d.v_cache, kKvSlots<C> * kKvPerLayer<C>));
-    MK_TRY(device_new(d.rope, n_ctx * M::head_dim));
+    MK_TRY(device_new(d.rope, n_ctx * M::n_rot));
     MK_TRY(device_new(d.scores, M::n_head * n_ctx));
+    if constexpr (kStateBytesFixed<Phased<C>> > 0) {
+        // Zeros, as a sequence starts; a step at position 0 reads them as zeros anyway.
+        using Conv = buf::ConvState<Phased<C>>;
+        using Ssm  = buf::SsmState<Phased<C>>;
+        constexpr std::size_t conv = slots<Phased<C>, Conv> * Conv::bytes;
+        constexpr std::size_t ssm  = slots<Phased<C>, Ssm> * Ssm::bytes;
+        MK_TRY(device_new(d.conv_state, conv / sizeof(float)));
+        MK_TRY(device_new(d.ssm_state, ssm / sizeof(float)));
+        MK_TRY(cudaMemset(d.conv_state.get(), 0, conv));
+        MK_TRY(cudaMemset(d.ssm_state.get(), 0, ssm));
+    }
 
-    // The table ggml's CPU RoPE builds for each position, with the same F32 steps: the angle
-    // starts at the position and is multiplied by theta_scale from one pair to the next.
-    std::vector<float> table(n_ctx * M::head_dim);
-    const float theta_scale = std::pow(M::rope_base, -2.0f / static_cast<float>(M::head_dim));
+    // The table ggml's CPU RoPE builds for each position.
+    std::vector<float> table(n_ctx * M::n_rot);
     for (std::size_t pos = 0; pos < n_ctx; ++pos) {
-        float theta = static_cast<float>(pos);
-        for (std::size_t i = 0; i < kHalf<M>; ++i) {
-            table[pos * M::head_dim + i]            = std::cos(theta);
-            table[pos * M::head_dim + kHalf<M> + i] = std::sin(theta);
-            theta *= theta_scale;
-        }
+        rope_row(std::span{table}.subspan(pos * M::n_rot, M::n_rot), pos, M::rope_base);
     }
     MK_TRY(cudaMemcpy(d.rope.get(), table.data(), table.size() * sizeof(float),
                       cudaMemcpyHostToDevice));
