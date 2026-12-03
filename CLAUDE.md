@@ -153,6 +153,8 @@ cmake -S . -B build && cmake --build build -j && ctest --test-dir build
   `MODEL_GGUF` drops it from the build directory's cache, so the next configure of that
   directory takes the default rather than the rejected value. A rejected `MK_GPU` that looks
   like a catalogue type names it.
+- **Profiling:** device code is compiled with `-lineinfo` (measured: the megakernel's SASS and
+  resources do not change), so `ncu` can attribute samples to source lines.
 - **Sanitizers:** use a separate build directory with `-DENABLE_SANITIZERS=ON` (ASan and
   UBSan, host code only; use `compute-sanitizer` for kernels).
 - **Offline configure of a new build directory:** reuse the fetched sources with
