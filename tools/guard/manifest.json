@@ -95,6 +95,7 @@
     "b_abs_margin_nats": 1e-6,
     "determinism_runs_default": 2,
     "determinism_runs_schedule": 4,
+    "phase_check_draws": 3,
     "added_bytes_max": 65536,
     "file_bytes_max": 400000,
     "run_timeout_s": 600

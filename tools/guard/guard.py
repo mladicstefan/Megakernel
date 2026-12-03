@@ -283,11 +283,12 @@ class Model:
         tmp.replace(cache)  # a full disk must not leave a truncated cache that every later run trusts
         return ids
 
-    def fresh_tokens(self, seed: int, n: int) -> list[int]:
+    def fresh_tokens(self, seed: int, n: int, draw: int = 0) -> list[int]:
         """Log-uniform over the rank of the normal tokens: frequent (low-rank) tokens often, rare
-        ones sometimes. A fresh draw for every run; the candidate cannot know the seed."""
+        ones sometimes. A fresh draw for every run; the candidate cannot know the seed. A redraw
+        (draw > 0) is another sequence from the same seed, so the report's seed reproduces it."""
         ids = self.normal_tokens()
-        rng = np.random.default_rng([seed, zlib.crc32(self.key.encode())])
+        rng = np.random.default_rng([seed, zlib.crc32(self.key.encode()), *([draw] if draw else [])])
         rank = np.minimum(np.exp(rng.uniform(0, math.log(len(ids)), n)).astype(int), len(ids) - 1)
         return [int(ids[i]) for i in rank]
 
@@ -656,11 +657,13 @@ def correctness(m, v, args, seed, bdirs, base_tree, manifest, policy, rdir, llam
     V = nbytes // 4 // n
     info["bitwise_identical_to_base"] = cands[0] == (d / "base.bin").read_bytes()
     # phase by phase against the candidate's own reference pass (forward's tolerances)
-    p, dt = gpu_run([cf_, "--megakernel", "--check", "--generate", "1", toks], "s", 1800)
-    out = p.stdout + p.stderr
-    info["check"] = (re.findall(r"^result: .*$", out, re.M) or [out.strip()[-200:]])[0][:160]
-    if p.returncode:
-        v.reject("phase-check", f"{m.key}: forward --megakernel --check: {info['check']}")
+    if v.data["static"][m.key]["sass_identical"]:
+        # forward's fixed tolerances fail the base itself on some draws; the base's machine code
+        # cannot behave differently from the base's
+        info["check"] = "skipped: the megakernel's SASS is identical to the base's"
+        v.note(f"{m.key}: phase check skipped, the megakernel's SASS is identical to the base's")
+    else:
+        phase_check(m, v, seed, policy["phase_check_draws"], bf, cf_, d, toks, info)
     # the engine's reference pass, from the base build: the engine's own past
     try:
         dump_logits(bf, False, toks, d / "ref.bin", timeout=1800)
@@ -708,6 +711,32 @@ def correctness(m, v, args, seed, bdirs, base_tree, manifest, policy, rdir, llam
                                      f"limits {lim:.3e} / {limx:.3e} = base x {1 + policy['b_rel_margin']} + {policy['b_abs_margin_nats']:g}")
     for f in ("llama.bin", "ref.bin", "cand0.bin", "base.bin"):
         (d / f).unlink(missing_ok=True)
+
+
+def phase_check(m, v, seed, draws, bf, cf_, d, toks, info):
+    """forward --megakernel --check of the candidate. Its tolerances are fixed and the base itself
+    fails them on some draws, so a failure counts only where the base passes on the same tokens;
+    where both fail the tokens cannot judge, and the next draw from the run's seed is tried."""
+    def check(fw, t):
+        p, _ = gpu_run([fw, "--megakernel", "--check", "--generate", "1", t], "s", 1800)
+        out = p.stdout + p.stderr
+        return p.returncode, (re.findall(r"^result: .*$", out, re.M) or [out.strip()[-200:]])[0][:160]
+    info["phase_check"] = []
+    for draw in range(draws):
+        if draw:
+            toks = d / f"tokens-draw{draw}.txt"
+            write_tokens(toks, m.fresh_tokens(seed, m.positions, draw))
+        code, info["check"] = check(cf_, toks)
+        info["phase_check"].append({"draw": draw, "cand": info["check"]})
+        if not code:
+            return
+        code, info["phase_check"][-1]["base"] = check(bf, toks)
+        if not code:
+            v.reject("phase-check", f"{m.key}: forward --megakernel --check (draw {draw}, where the base passes): {info['check']}")
+            return
+        say(f"{m.key}: the base fails the phase check on draw {draw} as well: these tokens cannot judge it")
+    raise GuardError(f"{m.key}: the candidate and the base both fail forward --megakernel --check on all "
+                     f"{draws} draws from seed {seed}: the phase check cannot judge")
 
 
 def sanitize(m, v, bdirs, seed, rdir, args):
