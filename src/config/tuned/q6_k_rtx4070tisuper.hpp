@@ -29,6 +29,9 @@ struct Q6_KOnRtx4070TiSuper {
     static constexpr unsigned long_unroll = 8;
     template <unsigned Cols>
     static constexpr unsigned unroll_for = Cols / step >= long_row ? long_unroll : unroll;
+    // A warp's next long row in L2 while it reads this one (ops/matvec.hpp's prefetch_row).
+    template <unsigned Cols>
+    static constexpr bool prefetch_next_row = Cols / step >= long_row;
     MK_HOST_DEVICE static float weight(const Block* row, unsigned i) {
         return Q6_K::weight(row, i);
     }
