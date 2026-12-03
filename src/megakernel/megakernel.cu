@@ -6,6 +6,7 @@
 #include "megakernel/effects.hpp"
 #include "megakernel/ops/add.hpp"
 #include "megakernel/ops/attention.hpp"
+#include "megakernel/ops/conv.hpp"
 #include "megakernel/ops/delta_rule.hpp"
 #include "megakernel/ops/device.hpp"
 #include "megakernel/ops/gated_rms_norm.hpp"
@@ -217,24 +218,13 @@ __device__ void run(GatedAttentionMergePhase, const Step<C, B>& s) {
 template <MegakernelConfig C, class B>
 __device__ void run(DeltaInPhase, const Step<C, B>& s) {
     using M                  = typename C::Model;
-    constexpr unsigned kTaps = M::conv_kernel;
     auto* const        a     = s.out;
     float* const       kept  = s.state.conv;
     const float* const taps  = f32_at(s.base, s.w->ssm_conv1d);
     const bool         start = s.pos == 0;
     load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    for_rows<C>(typename B::Qkv{s.w->attn_qkv}, s.base, s.xs,
-                [a, kept, taps, start](unsigned c, float y) {
-                    float* const channel = kept + std::size_t{c} * (kTaps - 1);
-                    if (start) {
-                        for (unsigned i = 0; i + 1 < kTaps; ++i) {
-                            channel[i] = 0;
-                        }
-                    }
-                    a->qkv_mixed[c] = y;
-                    a->conv_out[c] =
-                        silu(conv_step<kTaps>(channel, taps + std::size_t{c} * kTaps, y));
-                });
+    conv_projection<C>(typename B::Qkv{s.w->attn_qkv}, s.base, s.xs, kept, taps, start,
+                       a->qkv_mixed, a->conv_out);
     for_rows<C>(typename B::Z{s.w->attn_gate}, s.base, s.xs,
                 [a](unsigned r, float y) { a->z[r] = y; });
     for_rows<C>(typename B::Beta{s.w->ssm_beta}, s.base, s.xs,
