@@ -46,7 +46,7 @@ stage's numbers and every rejection reason with its stage.
 |---|---|
 | 0 | accepted. The timing line says `faster by x%` or `no resolvable change`; with `--require-faster` only the first is accepted |
 | 1 | rejected; each `REJECT [stage] reason` line says why |
-| 2 | the guard could not judge (stale lock, a base that does not build, a model missing, a GPU timeout): treat as rejected |
+| 2 | the guard could not judge (stale lock, a base that does not build, a model missing, a GPU timeout, a phase check the base fails on every draw): treat as rejected |
 
 Stages, cheapest first, each stopping the run on a rejection: `paths`, `lint`, `build` (CPU),
 `static` (CPU), `correctness`/`determinism`/`phase-check`/`kl-base`/`kl-llama`/`argmax` (GPU,

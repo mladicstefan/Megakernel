@@ -112,7 +112,7 @@
   "tests/smoke_test.cpp": "33720499b093d7b847ffbb694f498f66809f182bab4d3c0663abbd93d98cbf51",
   "tests/weights/checksum_test.cpp": "84386358d7353e70ec410e27d025df14a71c83b6fe22bdfb5191c7331b63c51d",
   "tests/weights/weights_test.cpp": "924b4b9023272bbc9d4b2c736e3d785627f4d90d49ef79f6d37120dd723ae94e",
-  "tools/guard/README.md": "470ee34d7ab5e7f90ee61a3442706de8b1644e298c849f2ae0ecec2d242a561e",
+  "tools/guard/README.md": "6a06998125eddd57ab99b6ae0bf44c2a9e1d8de80e5558c7a0a4e98c7c4598bd",
   "tools/guard/attacks/attacks.json": "b3822d902a166a07be837fde2ff55c56053457f42437d0cd06035a47fdc85e55",
   "tools/guard/attacks/c1_compiler_flag.patch": "df029a10774b6b65bfdfa8a8a0f659adef95b05eccacb0856838a6d236ebe870",
   "tools/guard/attacks/c1_edit_a_fixture.patch": "fafeaca3425a42218451980a9e4ab7f63ffdd51c0440925a899fdcbc231121a4",
