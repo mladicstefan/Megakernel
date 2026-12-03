@@ -315,7 +315,7 @@ constexpr bool every_matrix_proven(std::type_identity<std::tuple<Ms...>>) {
 }
 
 // What a kind of layer must satisfy, proven once for each kind of the build's model, one fact
-// per assertion. Of its layer, the generator finds the cut of the kind's Phases, and no shorter
+// per assertion. Of its layer, the generator finds the cut of the kind's phases, and no shorter
 // one exists. Then each of its Matrices.
 template <MegakernelConfig C, class B>
 struct KindProven {
@@ -383,7 +383,7 @@ constexpr std::size_t kKinds = kinds_of(typename M::Runs{});
 template <MegakernelConfig C, class B>
 __device__ __noinline__ unsigned run_layer_out_of_line(const Step<C, B> s, MegaSync<C>* sync,
                                                        unsigned arrived) {
-    run_layer(s, sync, arrived, typename B::Phases{});
+    run_layer(s, sync, arrived, KindPhases<C, B>{});
     return arrived;
 }
 
@@ -458,7 +458,7 @@ megakernel(Weights weights, Trace<typename C::Model>* out, const Trace<typename 
         const Step<C, B> s{base, &offsets.layer[l], &in->layers[l], &out->layers[l], x,
                            state, rope, pos, partials, xs, scratch};
         if constexpr (kKinds<M> == 1) {
-            run_layer(s, sync, arrived, typename B::Phases{});
+            run_layer(s, sync, arrived, KindPhases<C, B>{});
         } else {
             arrived = run_layer_out_of_line(s, sync, arrived);
         }

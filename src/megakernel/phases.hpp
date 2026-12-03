@@ -790,7 +790,7 @@ template <MegakernelConfig C, class B, class... Ps>
 auto layer_ops(PhaseList<Ps...>) -> decltype(std::tuple_cat(
     std::declval<std::tuple<PhaseOp<Ps, C, B>, fusion::Barrier>>()...));
 template <MegakernelConfig C, class B>
-using LayerOps = decltype(layer_ops<C, B>(typename B::Phases{}));
+using LayerOps = decltype(layer_ops<C, B>(KindPhases<C, B>{}));
 
 // A decode step: the embedding and a barrier, the model's layers, one run of a kind's layer
 // ops for each of its runs, the logits and a barrier, then the pick.
