@@ -3,6 +3,7 @@
 #include "config/format_q6_k.hpp"
 #include "config/gpu_catalogue.hpp"
 #include "config/platform.hpp"
+#include "config/tuned/prefetch.hpp"
 #include "config/weight_format.hpp"
 
 #include <cstdint>
@@ -44,6 +45,10 @@ struct Q6_KOnRtx4070TiSuper {
         const unsigned i    = lane % (warp_size / 2);
         const unsigned g    = i / (Q6_K::group_weights / 2); // the group of 2i within 32 weights
         float          sum  = 0;
+        if constexpr (Cols / step >= long_row) {
+            // The steps after the first unroll in L2 before their loads: one DRAM wait a row.
+            prefetch_l2<(Cols / step - unroll_for<Cols>) * sizeof(Block)>(row + unroll_for<Cols>);
+        }
 #pragma unroll unroll_for<Cols>
         for (unsigned s = 0; s < Cols / step; ++s) {
             const Block& b = row[s];
