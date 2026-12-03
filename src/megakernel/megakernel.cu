@@ -206,17 +206,6 @@ __device__ void run(AttentionMergePhase, const Step<C, B>& s) {
     }
 }
 
-// qwen35's gated attention.
-template <MegakernelConfig C, class B>
-__device__ void run(GatedQkvPhase, const Step<C, B>& s) {
-    using M       = typename C::Model;
-    auto* const a = s.out;
-    load_normed<C>(s.x, f32_at(s.base, s.w->attn_norm), M::n_embd, s.xs, s.scratch);
-    matvec<C>(typename B::Q{s.w->q}, s.base, s.xs, a->Qcur_full);
-    matvec<C>(typename B::K{s.w->k}, s.base, s.xs, a->Kcur);
-    matvec<C>(typename B::V{s.w->v}, s.base, s.xs, a->Vcur);
-}
-
 template <MegakernelConfig C, class B>
 __device__ void run(GatedAttentionPartPhase, const Step<C, B>& s) {
     constexpr unsigned kKvHeads = C::Model::n_head_kv;
