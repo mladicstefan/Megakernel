@@ -24,6 +24,12 @@ struct K4OnRtx4070TiSuper {
     static constexpr unsigned alignment     = F::alignment;
     // Steps whose loads issue together: a block per SM on the 9B leaves registers to spare.
     static constexpr unsigned unroll = 4;
+    // A row of long_row steps or more (the 9B's 4,096 and 12,288 columns; the 0.6B's are
+    // shorter) issues long_unroll: one block per SM leaves registers for twice the loads.
+    static constexpr unsigned long_row    = 16;
+    static constexpr unsigned long_unroll = 8;
+    template <unsigned Cols>
+    static constexpr unsigned unroll_for = Cols / step >= long_row ? long_unroll : unroll;
     MK_HOST_DEVICE static float weight(const Block* row, unsigned i) {
         return F::weight(row, i);
     }
@@ -39,7 +45,7 @@ struct K4OnRtx4070TiSuper {
         const unsigned h    = lane / (warp_size / 2);
         const unsigned at   = h * sub_bytes + lane % (warp_size / 2) * 2; // byte of qs, word 0
         float          sum  = 0;
-#pragma unroll unroll
+#pragma unroll unroll_for<Cols>
         for (unsigned s = 0; s < Cols / step; ++s) {
             const Block& b = row[s];
             // Aligned: a block starts on 2 bytes, and every field and offset here is even.

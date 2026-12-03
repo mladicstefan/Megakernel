@@ -22,6 +22,12 @@ struct Q6_KOnRtx4070TiSuper {
     static constexpr unsigned alignment     = Q6_K::alignment;
     // Steps whose loads issue together, as Q4_K's kernel on this card.
     static constexpr unsigned unroll = 4;
+    // A row of long_row steps or more (the 9B's 4,096 and 12,288 columns; the 0.6B's are
+    // shorter) issues long_unroll: one block per SM leaves registers for twice the loads.
+    static constexpr unsigned long_row    = 16;
+    static constexpr unsigned long_unroll = 8;
+    template <unsigned Cols>
+    static constexpr unsigned unroll_for = Cols / step >= long_row ? long_unroll : unroll;
     MK_HOST_DEVICE static float weight(const Block* row, unsigned i) {
         return Q6_K::weight(row, i);
     }
@@ -38,7 +44,7 @@ struct Q6_KOnRtx4070TiSuper {
         const unsigned i    = lane % (warp_size / 2);
         const unsigned g    = i / (Q6_K::group_weights / 2); // the group of 2i within 32 weights
         float          sum  = 0;
-#pragma unroll unroll
+#pragma unroll unroll_for<Cols>
         for (unsigned s = 0; s < Cols / step; ++s) {
             const Block& b = row[s];
             // Aligned: a block starts on 2 bytes, and every field and offset here is even.
