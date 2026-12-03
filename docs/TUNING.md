@@ -176,16 +176,17 @@ reads the guard's verdict and restates none of them.
 
 ## 5. What a tuning agent may and may not touch
 
-The guard's default allowed list, unchanged: `src/megakernel/megakernel.cu`, `megakernel.hpp`,
-`delta_net.hpp`, `src/megakernel/*.cuh`, `src/config/format_*.hpp`, `src/config/tuned/**`,
+The guard's default allowed list: `src/megakernel/megakernel.cu`, `megakernel.hpp`,
+`delta_net.hpp`, `src/megakernel/*.cuh`, `src/megakernel/ops/*.hpp` (the operations' bodies,
+which used to live in `megakernel.cu`), `src/config/format_*.hpp`, `src/config/tuned/**`,
 `src/config/config.hpp`. Every other path is rejected by the path check; every judge file
 (the guard, `tune/*.py`, `.claude/skills/**`, `CMakeLists.txt`, `apps/`, `tests/`, the proofs,
 the reference pass, the GPU catalogue and more: `manifest.json`'s `judge`) must also be byte-equal
 to the base's lock. `tune/ledger.tsv` is data: neither judge nor allowed, so a candidate cannot
 write it and appending rows does not stale the lock.
 
-**Schedule changes need a person.** `src/megakernel/phases.hpp` (the phases' declared effects)
-is off the list: the compile-time proofs trust its declarations, and a false one passes them
+**Schedule changes need a person.** `src/megakernel/phases.hpp` (the operations' declared
+effects and the op lists the generator cuts into phases) is off the list: the compile-time proofs trust its declarations, and a false one passes them
 (`docs/GUARD.md`, cheat 7). `tune/gate.py` has no way to pass the guard's `--profile schedule`;
 a person runs the guard directly with it and reviews the effects diff.
 
